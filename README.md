@@ -1,5 +1,14 @@
 # cogno-mcp
 
+[![PyPI version](https://img.shields.io/pypi/v/cogno-mcp)](https://pypi.org/project/cogno-mcp/)
+[![Downloads/month](https://img.shields.io/pypi/dm/cogno-mcp)](https://pypi.org/project/cogno-mcp/)
+[![License](https://img.shields.io/pypi/l/cogno-mcp)](https://github.com/sudoers-ai/cogno-mcp/blob/main/LICENSE)
+
+> ⭐ **Using this library?** A star is how other builders find it —
+> and issues and PRs are genuinely welcome.
+> Want to see the whole organism running? Try the live Cogno on
+> WhatsApp, or explore the ecosystem: https://github.com/sudoers-ai
+
 **Bridge an MCP server's tools to the Cogno tool contract.**
 
 The third tool source for the Cogno stack — alongside in-process skills
