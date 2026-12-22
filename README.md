@@ -33,8 +33,9 @@ MCP server ──(stdio/HTTP/SSE)──▶ MCPDispatcher ──▶ ToolDispatche
 pip install "cogno-mcp[mcp]"     # [mcp] pulls the official MCP SDK (for transport)
 ```
 
-> `cogno-anima` (the contract) is a runtime dep not yet on PyPI — install it from
-> git first; see `.github/workflows/ci.yml`. Without the `[mcp]` extra the
+> `cogno-anima` (the contract) is a runtime dep; `pip install` pulls it from PyPI
+> automatically. CI installs it from git to test against its `main`; see
+> `.github/workflows/ci.yml`. Without the `[mcp]` extra the
 > `MCPDispatcher` still works against any session you provide; the transport
 > helpers raise a clear `MCPUnavailableError`.
 
