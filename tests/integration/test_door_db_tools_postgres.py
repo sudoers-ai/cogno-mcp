@@ -283,7 +283,8 @@ NULL_LINK = " is null between false and true"
 def test_a_server_writes_an_operand_as_often_as_the_door_counts(admin, schema, expression, times):
     """The rule the count of the door stands on, in the words of the server: its plan shows every copy."""
     plan = said_of(admin, f'SELECT {expression} FROM "{schema}".parts p')["Plan"]
-    assert len(re.findall(r"\bp\.id\b", json.dumps(plan["Output"]))) == times
+    # a plan over one table may write the column without its alias: both spellings are the operand
+    assert len(re.findall(r"(?<![\w.])(?:p\.)?id\b", json.dumps(plan["Output"]))) == times
     reader = db_tools._Reader(listed(schema), limits())
     try:
         reader.read(db_tools._tokens(f"select {expression} from parts p", limits()))
