@@ -681,6 +681,194 @@ def test_reading_costs_what_the_statement_is_long():
     assert time.process_time() - began < 5
 
 
+# ───────────────────────────── parentheses where a table stands ─────────────────────────────
+
+SAID = frozenset("SELECT FROM JOIN LEFT INNER CROSS ON AS UNION ALL OFFSET WHERE".split())
+ENDS = frozenset(("", ")", ",", "JOIN", "LEFT", "INNER", "CROSS", "WHERE", "UNION", "OFFSET"))
+
+
+def tokens_of(text):
+    """Of a statement, or of what is sent for it: the words of ``SAID``, the signs, and ``x`` for the rest."""
+    found = re.findall(r'"[^"]*"|\w+|[^\s\w]', text)
+    return [each.upper() if each.upper() in SAID or not (each[0] in '"_' or each[0].isalnum()) else "x"
+            for each in found if each.lower() != "outer"] + [""]
+
+
+def expect(right):
+    if not right:
+        raise ValueError
+
+
+def skip(t, at):
+    """Over an expression, to what ends it."""
+    began, inside = at, 0
+    while inside or t[at] not in ENDS:
+        inside += (t[at] == "(") - (t[at] == ")")
+        expect(t[at])
+        at += 1
+    expect(at > began)
+    return at
+
+
+def a_query(t, at):
+    """PostgreSQL's own rule (``select_with_parens`` and what is in it), as far as these tests write one."""
+    while True:
+        if t[at] == "(":
+            at = a_query(t, at + 1) + 1
+            expect(t[at - 1] == ")")
+        else:
+            expect(t[at] == "SELECT")
+            at = a_from(t, t.index("FROM", at) + 1, commas=True)[0]
+            at = skip(t, at + 1) if t[at] == "WHERE" else at
+        if t[at] != "UNION":
+            return skip(t, at + 1) if t[at] == "OFFSET" else at
+        at += 2 if t[at + 1] == "ALL" else 1
+
+
+def a_table(t, at):
+    """``table_ref``, one of them: where it ends, and whether it is a join in parentheses with no alias."""
+    joined = False
+    if t[at] == "(":
+        try:
+            end = a_query(t, at + 1)
+            expect(t[end] == ")")
+        except ValueError:
+            end, joined = a_from(t, at + 1)
+            expect(joined and t[end] == ")")                # a join, and never one table
+        at = end
+    else:
+        expect(t[at] == "x")
+    at += 1
+    expect(t[at] != "AS" or t[at + 1] == "x")
+    alias = t[at] == "AS" or t[at] == "x"
+    return at + (t[at] == "AS") + alias, joined and not alias
+
+
+def a_from(t, at, commas=False):
+    at, joined = a_table(t, at)
+    while t[at] in ("JOIN", "LEFT", "INNER", "CROSS") or commas and t[at] == ",":
+        sign = t[at]
+        at = a_table(t, at + (1 if sign in ("JOIN", ",") else 2))[0]
+        if sign not in ("CROSS", ","):
+            expect(t[at] == "ON")
+            at = skip(t, at + 1)
+        joined = True
+    return at, joined
+
+
+def fits(text):
+    """Would PostgreSQL read it? The names and the values are not looked at."""
+    t = tokens_of(text)
+    try:
+        return t[a_query(t, 0)] == ""
+    except ValueError:
+        return False
+
+
+def a_join(rng, joins, wrong):
+    """``joins`` of them, in parentheses on either side; ``wrong`` is how often one table is put in them too."""
+    def alias():
+        return rng.choice(("", " o{}", " as o{}")).format(rng.randrange(9))
+
+    def shut(sql):
+        for _ in range(rng.choice((1, 1, 2))):
+            sql = f"({sql})"
+        return sql + alias()
+    if not joins:
+        sql = rng.choice(("orders", "buyers", "orders", "buyers", "(select id from {})",
+                          "((select 1 from {}) union all (select id from {}))"))
+        sql = sql.format(*(a_join(rng, 0, wrong / 2) for _ in range(sql.count("{}")))) + alias()
+        return shut(sql) if rng.random() < wrong else sql
+    first = rng.choice((0, joins - 1, rng.randrange(joins)))
+    left, right = a_join(rng, first, wrong), a_join(rng, joins - 1 - first, wrong)
+    left = shut(left) if first and rng.random() < .5 else left
+    right = shut(right) if first < joins - 1 else right
+    sign = rng.choice(("left join", "left outer join", "inner join", "join", "cross join"))
+    on = "" if sign == "cross join" else rng.choice((" on true", " on (id = 1)", " on id = 1 and (id > 0 or city = 'x')"))
+    return f"{left} {sign} {right}{on}"
+
+
+ROOM = dict(max_statement_chars=100_000, max_nesting=100, max_terms=10_000)
+LONE = re.compile(r"\( t:\w+( AS)?( t:\w+)? \)")
+
+
+def test_what_is_in_parentheses_in_a_from_is_a_join_or_a_query():
+    """Against a reader of PostgreSQL's rule: what it reads is let through, and still reads when written again;
+    what it does not is refused here, and not by the database."""
+    rng, seen = random.Random(16), {True: set(), False: set()}
+    for at in range(3200):
+        joins = at % 16 + 1
+        sql = "select count(*) from " + a_join(rng, joins, wrong=rng.choice((0, 0, .1)))
+        if fits(sql):
+            text = asked(sql, **ROOM)
+            assert fits(text) and not LONE.search(short(text)), sql
+        else:
+            assert refusal(sql, **ROOM) == "parentheses", sql
+        seen[fits(sql)].add(joins)
+    assert seen[True] == seen[False] == set(range(1, 17))
+
+
+def test_no_heap_of_words_leaves_one_table_in_parentheses():
+    rng, through = random.Random(17), 0
+    pieces = ("(", "(", ")", ")", "orders", "buyers", "as", "join", "left join", "cross join", "on true", ",",
+              "(select 1 from orders)", "union", "o", "where true", "limit 1")
+    for _ in range(40_000):
+        sql = "select 1 from " + " ".join(rng.choices(pieces, k=rng.randrange(1, 9)))
+        try:
+            text = short(asked(sql, **ROOM))
+        except QueryRefused:
+            continue
+        through += "FROM (" in text
+        assert not LONE.search(text), sql
+    assert through > 200
+
+
+#: Each form of a parenthesis where a table stands, and the rule of PostgreSQL's grammar that reads it.
+FORMS = {
+    "(a join b) — joined_table": "(orders a join buyers b on a.id = b.id)",
+    "(a join b) x — joined_table alias_clause": "(orders a join buyers b on a.id = b.id) x",
+    "(a join b) as x": "(orders cross join buyers) as x",
+    "((a join b)) — joined_table in its own parentheses": "((orders cross join buyers))",
+    "((a join b)) x": "((orders cross join buyers)) x",
+    "((a join b) x join c)": "((orders cross join buyers) x left join orders o on true)",
+    "(select) x — select_with_parens alias_clause": "(select id from orders) x",
+    "(select) — with no alias, from PostgreSQL 16": "(select id from orders)",
+    "((select)) x — select_with_parens in its own": "((select id from orders)) x",
+    "((select) x join b)": "((select id from orders) x join buyers on true)",
+    "((select) union (select)) x": "((select id from orders) union all (select id from buyers)) x",
+}
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("place", ["select 1 from {}", "select 1 from orders, {}", "select 1 from orders cross join {}",
+                                   "select 1 from {} left join buyers b9 on true"])
+def test_the_forms_a_parenthesis_takes_where_a_table_stands(form, place):
+    sql = place.format(FORMS[form])
+    assert fits(sql) and fits(asked(sql, **ROOM))
+
+
+def test_a_query_in_parentheses_keeps_its_own_order_and_limit():
+    for end in ("order by id, 1", "limit 1", "offset 1", "union select 1 from orders", "intersect (select 1)"):
+        assert asked(f"select 1 from ((select id from orders) {end}) x")
+        assert asked(f"with x as ((select id from orders) {end}) select 1 from x")
+    assert asked("with x as (((select id from orders))) select 1 from x")
+    assert asked("select id from orders union all ((select id from buyers))")
+
+
+@pytest.mark.parametrize("joins", range(1, 19))
+def test_sixteen_joins_one_inside_another_and_no_more(joins):
+    sql = f"buyers b{joins}"
+    for at in range(joins - 1, -1, -1):
+        sql = f"buyers b{at} left join {sql if at == joins - 1 else f'({sql})'} on b{at}.id = b{at + 1}.id"
+    lone = sql.replace(f"join buyers b{joins} ", f"join (buyers b{joins}) ")
+    assert fits(f"select 1 from {sql}") and lone != sql
+    if joins > 16:
+        assert refusal(f"select 1 from {sql}", **ROOM) == "joins"
+        return
+    assert fits(asked(f"select 1 from {sql}", **ROOM))
+    assert refusal(f"select 1 from {lone}", **ROOM) == "parentheses"
+
+
 # ───────────────────────────── the statement: what is refused before the database ──────────────
 
 REFUSED = {
@@ -695,6 +883,7 @@ REFUSED = {
              "with recursive x as (select id from orders) select * from x",
              "select id into other from orders", "select id from orders for update",
              "select id from orders for share", "select id from orders, lateral (select 1) y",
+             "select 1 from orders, lateral now() n", "select 1 from orders left join lateral (orders) on true",
              "select id from orders tablesample system (1)", "select values(1) from orders",
              "select id operator(pg_catalog.+) 1 from orders"],
     "function": ["select set_config('a', 'b', true) from orders", "select pg_sleep(9) from orders",
@@ -717,7 +906,25 @@ REFUSED = {
              "select cast(id as 'text') from orders", "select id from orders where id = 1::",
              "select id::pg_catalog.text from orders"],
     "parentheses": ["select id from orders) as x, (select id from orders", "select (id from orders",
-                    "select id from orders)"],
+                    "select id from orders)",
+                    # one table in parentheses, or something that is neither a join nor a query
+                    "select 1 from (orders)", "select 1 from (orders o)", "select 1 from (orders as o)",
+                    "select 1 from (orders) o", "select 1 from ((orders))", "select 1 from (orders o) x",
+                    "select 1 from orders left join (buyers b) on true", "select 1 from orders, (buyers)",
+                    "select 1 from ((orders) join buyers on true)", "select 1 from orders, ()",
+                    "select 1 from (orders, buyers)", "select 1 from (orders join buyers on true, orders)",
+                    "select 1 from ((select 1 from orders) x)", "select 1 from ((select 1) x union select id from orders)",
+                    "select 1 from ((orders cross join buyers) x)", "select 1 from orders, (current_date)",
+                    "select 1 from orders, (now())", "select 1 from orders, (case when true then 1 end)",
+                    "select 1 from (orders where true) x", "select 1 from (orders limit 1) x",
+                    "select 1 from ((orders cross join buyers) limit 1) x", "select 1 from ((select 1 from orders) where true) x",
+                    "select 1 from (orders union select 1) x",
+                    "select 1 from (orders cross join buyers) (select 1)", "select 1 from (select 1) as (orders cross join buyers)",
+                    # …and where only a query stands
+                    "with x as (orders) select 1 from x", "with x as (orders cross join buyers) select 1 from x",
+                    "with x as ((orders cross join buyers)) select 1 from x",
+                    "select id from orders union (orders)", "select id from orders union all ((buyers))",
+                    "select id from orders except (orders limit 1)", "select id from orders intersect (orders, buyers)"],
     "no_table": ["select 1", "select * from vault", "select id from \n company", "select orders from vault",
                  "select id from public.orders"],
     "nested": ["select " + "(" * 9 + "1" + ")" * 9 + " from orders"],

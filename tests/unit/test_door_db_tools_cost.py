@@ -256,7 +256,7 @@ class Writer:
             written += each[2] + (0 if sign.startswith(",") else width)
             size, made, given = size + each[3], made + each[4], given + each[6]
             held += each[5] + given * TEXT                  # one side of a join is kept, or sorted
-        if self.rng.random() < .2 and "," not in text:
+        if self.rng.random() < .2 and many > 1 and "," not in text:      # around one table they are no SQL
             text = f"({text})"
         return (text, [each[1:3] for each in sources], width, size + written, made + written, held, given,
                 full * (many - 1))

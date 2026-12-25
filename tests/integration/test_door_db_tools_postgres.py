@@ -330,10 +330,12 @@ def doubled(levels):
 
 
 def nested_left(joins, at=0):
-    """The last table is inside all the others, and each condition is an outer join's."""
+    """The last table is inside all the others, and each condition is an outer join's. What is in parentheses is
+    a join: PostgreSQL reads none around one table."""
     if at == joins:
         return f"parts p{at}"
-    return f"parts p{at} left join ({nested_left(joins, at + 1)}) on p{at}.id = p{at + 1}.id and (p{at + 1}.id > 0 or p{at}.id = 1)"
+    inner = nested_left(joins, at + 1)
+    return f"parts p{at} left join {inner if at == joins - 1 else f'({inner})'} on p{at}.id = p{at + 1}.id and (p{at + 1}.id > 0 or p{at}.id = 1)"
 
 
 HOSTILE = {
