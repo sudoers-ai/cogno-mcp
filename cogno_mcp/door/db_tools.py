@@ -63,6 +63,10 @@ ANSWERS: "Mapping[str, str]" = MappingProxyType({
     "nested": "the statement is nested too deep; write it with fewer parentheses inside one another",
     "too_many": "the statement names too many things; ask for less in one statement",
     "row": "a whole row is not a value here: name its columns, or compare it with another row",
+    "number": "a number has at most 40 digits and an exponent of at most 40, in quotes too",
+    "text": "a text in quotes has at most 2000 characters",
+    "pattern": "the pattern of LIKE and the format of to_char are a text in quotes, written right there",
+    "trim": "btrim takes one argument: the text whose spaces it removes",
     "no_table": "the statement reads none of the tables db_schema lists",
     "unknown_table": "unknown table; call db_schema without `table`",
     "unknown_tool": "unknown tool",
@@ -121,9 +125,11 @@ _KEYWORDS = frozenset("""
 _NOT_RESERVED = frozenset("""
     by over partition filter between exists coalesce nullif greatest least
     join inner left right full outer cross is like ilike""".split())
-#: The functions, all of the database's own catalog. None writes, waits, multiplies a text, or reads a
-#: file or a setting, and none goes over one of its values once for each character of another: that is
-#: why BTRIM is called with the text alone.
+#: The functions, all of the database's own catalog. None writes, waits, or reads a file or a setting; none
+#: goes over one of its values once for each character of another, which is why BTRIM is called with the text
+#: alone; and none makes a text longer than what it is given (``repeat``, ``lpad``, ``rpad``, ``format``,
+#: ``string_agg``, ``array_fill`` and ``generate_series`` are not here) but TO_CHAR, which writes a few
+#: characters for each one of its format: that is why the format is a text in quotes.
 FUNCTIONS = frozenset("""
     count sum avg min max stddev variance bool_and bool_or abs round ceil floor trunc lower upper
     length btrim substr date_trunc date_part to_char now row_number rank dense_rank lag lead
@@ -303,6 +309,17 @@ _JOINS = frozenset(("join", "inner", "cross", "left", "right", "full", "outer"))
 #: here, nor the AND of a BETWEEN: ``a = b IS NULL IN (c)`` is read as ``((a = b) IS NULL) IN (c)``.
 _NEW_OPERAND = frozenset(", and or select where when then else on having by".split())
 _CLAUSE_ENDS = frozenset("where group having order limit offset union intersect except".split())
+#: The most digits of a number the agent writes, and its largest exponent…
+_MAX_DIGITS = 40
+#: …and the most characters of a text. Who reads the tables of a company needs no more, and a value is what the
+#: server copies whole each time it is used: ``'1e130000'::numeric`` is a hundred and thirty thousand digits.
+_MAX_TEXT = 2_000
+#: What a database reads as a number when a text is given where one is due, with a cast or without.
+_NUMBER = re.compile(r"\s*[-+]?(?P<digits>0[xob][0-9a-f_]+|[0-9_]*(?:\.[0-9_]*)?)(?:e[-+]?(?P<power>[0-9_]+))?\s*",
+                     re.I)
+#: A format of TO_CHAR that may write a digit, an E and a digit, as ``9"e"99999`` does: something that is no
+#: space, no sign of punctuation and no letter in quotes (``~``, see ``_Reader._format``) on both sides of it.
+_WRITES_EXPONENT = re.compile(r"[^~\s,;:/()e]e[-+]?[^~\s,;:/()e]", re.I)
 #: What the reader remembers of a token that is not a word or a sign of the statement.
 _A_NAME, _A_VALUE, _A_TYPE = "a name", "a value", "a type"
 #: How many BETWEEN and IN may stand one on the left side of another (see ``_Level.copies``). A BETWEEN
@@ -392,11 +409,12 @@ class _Reader:
         self._ended = False                     # did a value, or a table, end just before?
         self._type_next = False
         self._item = self._named = ""           # what stood before the last name, and the name
+        self._exponent = self._to_numeric = False       # a text holds a long one; and something is cast
         self.written_out = 0
 
     def read(self, tokens: "list[tuple[str, str]]") -> str:
         for at, (kind, text) in enumerate(tokens):
-            after_kind, after = tokens[at + 1] if at + 1 < len(tokens) else ("", "")
+            (after_kind, after), (_, then) = (tokens[at + 1:at + 3] + [("", "")] * 2)[:2]
             self._levels[-1].operand += len(text) * self._levels[-1].depth
             if self._type_next and text not in _TYPES:
                 raise QueryRefused("type")
@@ -407,21 +425,30 @@ class _Reader:
                 except UnicodeEncodeError:
                     raise QueryRefused("characters") from None
                 self._count()
+                self._literal(text[1:-1], after)
                 self._levels[-1].operand += _LONG_NUMBER * bool(_EXPONENT.search(text))
                 self._write(text.replace("%", "%%"), _A_VALUE, ended=True)
             elif kind == "number":
                 self._count()
+                if len(text) - ("." in text) > _MAX_DIGITS:
+                    raise QueryRefused("number")
                 self._write(text, _A_VALUE, ended=True)
             elif kind == "sign":
+                if text == "," and self._levels[-1].opener == "to_char":
+                    if (after_kind, then) != ("string", ")"):
+                        raise QueryRefused("pattern")
+                    self._format(after[1:-1])
                 self._sign(text, after)
             else:
                 self._word(text, after_kind, after)
                 if self._before in ("like", "ilike") and not _in_quotes(tokens[at + 1:at + 5]):
-                    raise QueryRefused("types")             # a pattern is tried at every place of the text
+                    raise QueryRefused("pattern")           # it is tried at every place of the text
         if self._type_next:
             raise QueryRefused("type")
         if self._open:
             raise QueryRefused("parentheses")
+        if self._exponent and self._to_numeric:             # SUBSTR may take the number out of the text
+            raise QueryRefused("number")
         self._selected(whole := self._levels[0])            # what is in a CASE nobody ended is no statement
         # a column FULL JOIN … USING merges is written as one of each table, wherever it is named
         self.written_out = (whole.built + whole.operand) * (1 + self._full)
@@ -451,6 +478,28 @@ class _Reader:
         level.columns = max(level.columns, min(columns, _MOST_COLUMNS))
         level.items, level.width, level.steps, level.names, level.stars = 1, 0, 0, set(), []
 
+    # — values
+
+    def _literal(self, text: str, after: str) -> None:
+        """No text the agent writes is long, or stands for a long number. One that is only compared is not cast,
+        so it may have more digits (a bar code has), and hold an exponent by accident (a UUID does)."""
+        if len(text) > _MAX_TEXT:
+            raise QueryRefused("text")
+        compared = after != "::" and (self._before in _COMPARES or self._before in ("like", "ilike")
+                                      or self._levels[-1].kind == "in")
+        number = _NUMBER.fullmatch(text)
+        if number is not None and number["digits"].strip("._"):
+            power = (number["power"] or "").replace("_", "")
+            if int(power or 0) > _MAX_DIGITS or (
+                    not compared and sum(map(str.isalnum, number["digits"])) > _MAX_DIGITS):
+                raise QueryRefused("number")
+        elif not compared and _EXPONENT.search(text):
+            self._exponent = True
+
+    def _format(self, text: str) -> None:
+        written = re.sub('"([^"]*)"', lambda words: re.sub("[a-df-z]", "~", words[1], flags=re.I), text)
+        self._exponent = self._exponent or bool(_WRITES_EXPONENT.search(written))
+
     # — signs
 
     def _sign(self, text: str, after: str) -> None:
@@ -462,7 +511,7 @@ class _Reader:
             return
         elif text == ",":
             if level.opener == "btrim":
-                raise QueryRefused("function")
+                raise QueryRefused("trim")
             self._new_operand(level)
             level.condition = False
             level.items += level.kind == "in" or level.clause == "select"
@@ -490,8 +539,8 @@ class _Reader:
                 raise QueryRefused("nested")
         if after in ("select", "with"):
             kind = "query"
-        elif opener in _LISTS or opener == _A_TYPE:
-            kind = "list"
+        elif (opener in _LISTS and (opener != "by" or self._before_that == "group")) or opener == _A_TYPE:
+            kind = "list"                                   # ORDER BY (a, b) sorts by a row, and builds it
         elif level.naming:
             kind, clause = "tables", "from"
         elif opener == "in":
@@ -511,10 +560,10 @@ class _Reader:
         level = self._leave()
         self._exists -= level.opener == "exists"
         parent = self._levels[-1]
-        if level.row and not (
-                after in _COMPARES or after in ("in", "not", "::") or level.opener in _COMPARES
-                or parent.kind == "in" or parent.opener == "count" or (parent.cast and after == "as")):
-            raise QueryRefused("row")
+        if level.row and (after == "::" or not (
+                after in _COMPARES or after in ("in", "not") or level.opener in _COMPARES
+                or parent.kind == "in" and after in (",", ")"))):
+            raise QueryRefused("row")                       # compared, column by column, it is never built
         if level.query and not level.offset and level.opener not in ("exists", "as"):
             # A fence: without it a planner may write what is selected here into every place outside
             # that uses it, and that doubles at each level. EXISTS selects nothing, and what follows
@@ -549,8 +598,7 @@ class _Reader:
             level.stars.append(self._named if self._before == "." else "")
         if self._before == "." and not (
                 level.clause == "select" and after in (",", "from")
-                and self._item in ("select", "all", "distinct", ",", ")")
-                or level.opener == "count" and after == ")" and self._item in ("(", "distinct")):
+                and self._item in ("select", "all", "distinct", ",", ")")):
             raise QueryRefused("row")                       # ``t.*`` in an expression is a whole row
 
     # — words
@@ -560,6 +608,7 @@ class _Reader:
         plain = self._before not in (".", "as")             # after either, any word is a name
         if self._type_next:
             self._type_next = False
+            self._to_numeric = self._to_numeric or text == "numeric"
             # cut where it is made: a text that holds a text doubles its quotes, each time
             self._write(f"varchar ( {self._limits.max_bytes} )" if text == "text" else text, _A_TYPE,
                         ended=True)

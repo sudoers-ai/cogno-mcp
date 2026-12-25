@@ -468,12 +468,10 @@ def test_whatever_is_let_through_is_made_of_our_alphabet_only(pieces, longest):
 # ───────────────────────────── the statement: what it can cost ─────────────────────────────
 
 def test_a_cast_to_text_is_cut_where_it_is_made():
-    """A row written as text doubles the quotes inside it, so a few casts one in another are gigabytes:
-    each is cut to the bytes of the whole answer."""
-    assert short(asked("select ((id, note)::text, 1)::text from orders")) == (
-        "SELECT ( ( c:id , c:note ) :: varchar ( 900 ) , 1 ) :: varchar ( 900 ) FROM t:orders")
-    assert short(asked("select cast((id, 1) as text) from orders")) == (
-        "SELECT CAST ( ( c:id , 1 ) AS varchar ( 900 ) ) FROM t:orders")
+    """No text that is made is longer than the whole answer."""
+    assert short(asked("select (id::text)::text from orders")) == (
+        "SELECT ( c:id :: varchar ( 900 ) ) :: varchar ( 900 ) FROM t:orders")
+    assert short(asked("select cast(id as text) from orders")) == "SELECT CAST ( c:id AS varchar ( 900 ) ) FROM t:orders"
     assert "varchar ( 77 )" in asked("select id::text from orders", max_bytes=77)
     assert not re.search(r"(::|AS) text\b", scoped("select id::text from orders").sql.split("door_sized")[0])
     assert asked("select text 'a' from orders").startswith("SELECT text 'a'"), "a literal is as long as written"
@@ -526,9 +524,21 @@ def test_a_fence_cannot_be_asked_off():
     "select o.id, (o).* from orders o", "select coalesce(1, o).* from orders o",
     "select shop.orders.* from orders", "select 1 from orders o group by id, o.*, id",
     "select count(o.* = 1) from orders o", "select count(1 + o.*) from orders o", "select (id, 1) as x from orders", "select cast((id, 1) is null as text) from orders",
-    "select (id, 1) x from orders"])
+    "select (id, 1) x from orders",
+    # as a text it is all its columns written one after the other, with the quotes in them doubled
+    "select (id, note)::text from orders", "select ((id, note)::text, 1)::text from orders",
+    "select cast((id, 1) as text) from orders", "select cast((id, 1)::text as text) from orders",
+    "select note in ((id, note)::text) from orders", "select note = (id, note)::text from orders",
+    "select id from orders where (id, note)::text = note",
+    # and given to a call, or sorted by, it is built
+    "select count((id, 1)) from orders", "select count(distinct (id, note)) from orders",
+    "select count(o.*) from orders o", "select count(distinct o.*) from orders o",
+    "select id from orders order by (id, note)", "select id from orders order by (id, note) desc",
+    "select count(*) over (order by (id, note)) from orders", "select sum(id order by (id, note)) from orders",
+    "select count(*) over (partition by (id, note)) from orders", "select id from orders group by id, (id, note)"])
 def test_a_whole_row_is_not_a_value(sql):
-    """A row that holds a row twice doubles at each sub-query, without a cast."""
+    """A row that holds a row twice doubles at each sub-query, without a cast; and one of a thousand columns is
+    a thousand copies of the value they name."""
     assert refusal(sql) == "row"
 
 
@@ -538,12 +548,12 @@ def test_a_row_is_compared_by_every_sign(sign):
     assert asked(f"select id from orders where (select id, 2 from buyers) {sign} (id, 1)")
 
 
-def test_a_row_can_be_compared_and_counted_and_a_table_is_no_value():
+def test_a_row_can_be_compared_and_a_table_is_no_value():
     for sql in ("select id from orders where (id, note) in (select id, city from buyers)",
                 "select id from orders where (id, note) not in ((1, 'a'), (2, 'b'))",
                 "select id from orders where (id, note) = (1, 'a')", "select id from orders where (id, 1) <= (total, 2)",
-                "select count(distinct (id, note)), count((id, 1)) from orders",
-                "select count(o.*), count(distinct o.*) from orders o",
+                "select count((id, 1) = (1, id)), count(*) from orders", "select id from orders group by (id, note)",
+                "select count(*) from (select distinct id, note from orders) x", "select id from orders order by (id), (note)",
                 "select o.*, b.* from orders o, buyers b", "select distinct o.* from orders o",
                 "select id from orders where id in (1, 2) order by id, note"):
         assert only_our_alphabet(asked(sql)), sql
@@ -703,18 +713,25 @@ REFUSED = {
                  "select id from public.orders"],
     "nested": ["select " + "(" * 9 + "1" + ")" * 9 + " from orders"],
     "too_many": ["select " + "id, " * 60 + "id from orders"],
-    "row": ["select (id, note) from orders", "select (o.*)::text from orders o"],
+    "row": ["select (id, note) from orders", "select (o.*)::text from orders o", "select (id, note)::text from orders",
+            "select count(o.*) from orders o"],
+    "number": ["select '1e131000'::numeric from orders", "select total + '1e131000' from orders",
+               "select " + "1" * 41 + " from orders"],
+    "text": ["select '" + "x" * 2001 + "' from orders"],
+    "pattern": ["select to_char(id, note) from orders", "select id from orders where note like note"],
+    "trim": ["select btrim(note, 'a') from orders"],
 }
 
 
 @pytest.mark.parametrize("code, sql", [(code, sql) for code, each in REFUSED.items() for sql in each],
                          ids=[f"{code}-{at}" for code, each in REFUSED.items() for at, _ in enumerate(each)])
 async def test_what_is_not_one_plain_read_never_reaches_the_database(code, sql):
+    bounds = limits(max_statement_chars=4000)
     with pytest.raises(QueryRefused) as refused:
-        scoped(sql)
+        scoped_query(sql, scope="acme", tables=TABLES, limits=bounds)
     assert refused.value.code == code and str(refused.value) == ANSWERS[code]
     db = Fake()
-    answer = await ask(db, sql)
+    answer = await ask(db, sql, bounds=bounds)
     assert (answer.is_error, answer.status, answer.detail) == (True, 400, {"code": code})
     assert db.scopes == [] and db.sent == []
 

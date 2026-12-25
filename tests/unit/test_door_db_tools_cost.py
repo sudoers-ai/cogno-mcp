@@ -362,9 +362,11 @@ def test_what_a_plain_statement_costs_is_its_length_and_its_columns():
 
 def test_the_longest_statement_that_is_let_through():
     bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
-    room = 100_000 - counted("select '' from orders")[0]
-    assert counted(f"select '{'x' * room}' from orders", bounds) == (100_000, None)
-    assert counted(f"select '{'x' * (room + 1)}' from orders", bounds) == (100_001, "too_many")
+    texts = ", ".join(["'" + "x" * 1996 + "'"] * 49)         # each is 2,000 with its quotes, its comma and its column
+    room = 100_000 - counted(f"select {texts}, '' from orders", bounds)[0]
+    assert 1000 < room < 2000
+    assert counted(f"select {texts}, '{'x' * room}' from orders", bounds) == (100_000, None)
+    assert counted(f"select {texts}, '{'x' * (room + 1)}' from orders", bounds) == (100_001, "too_many")
 
 
 def test_a_star_of_one_table_is_not_dearer_than_its_from_and_one_from_outside_is_the_dearest():
@@ -425,6 +427,89 @@ def test_a_star_a_person_would_write_is_let_through(sql):
     assert counted(sql)[1] is None and counted(sql)[0] < 2_000
 
 
+# ───────────────────────────── a value the agent makes ─────────────────────────────
+
+#: A few characters each, and more than a hundred thousand digits, or as many as are written.
+LONG_NUMBERS = ("1e131000", "1E+131000", "-1e131000", " 1e131000 ", ".5e-131000", "1.e131000", "1e41", "0e41", "1e0131000",
+                "1e13_1000", "1_0e1_31000")
+
+
+@pytest.mark.parametrize("place", [
+    "'{}'::numeric", "'{}' :: numeric (9, 2)", "cast('{}' as numeric)", "numeric '{}'", "('{}')::numeric", "'{}'::int",
+    # PostgreSQL reads a text as a number wherever a number is due, and no cast is written
+    "total + '{}'", "round('{}', 2)", "trunc('{}', 2)", "coalesce(total, '{}')", "greatest(total, '{}')", "- '{}'",
+    "case when true then total else '{}' end", "nullif('{}', total)", "total = '{}'", "total in (1, '{}')",
+    "total between '{}' and 1", "'{}'", "lower('{}')::numeric", "btrim('{}')::numeric", "(select '{}' x)"])
+def test_no_text_stands_for_a_long_number(place):
+    for number in LONG_NUMBERS:
+        assert refusal(f"select {place.format(number)} from orders", **vars(WIDE)) == "number", number
+        assert refusal(f"with w as (select {place.format(number)} x from orders) select x, x from w",
+                       **vars(WIDE)) == "number", number
+    for number in ("1e40", "1.5e-40", "1" * 40, "0." + "1" * 39, "-1", "", "NaN", "1e0040", "abc", "12e", "e9"):
+        assert asked(f"select {place.format(number)} from orders", **vars(WIDE)), number
+
+
+def test_a_number_is_as_long_as_forty_digits_in_quotes_or_out_of_them():
+    for digits in ("1" * 41, "0" * 41, "1" * 20 + "." + "1" * 21, "1" * 400):
+        for sql in ("select {} from orders", "select id from orders limit {}", "select '{}'::numeric from orders",
+                    "select '{}'::bigint from orders", "select cast('{}' as numeric) from orders",
+                    "select total * '{}' from orders", "select numeric '{}' from orders", "select sum('{}') from orders"):
+            assert refusal(sql.format(digits), **vars(WIDE)) == "number", (sql, digits)
+    for digits in ("1" * 40, "1" * 20 + "." + "1" * 20):
+        assert asked(f"select {digits}, '{digits}'::numeric from orders", **vars(WIDE))
+    for other in ("1e9", "1e131000", "1_000", "0xff", "0o17", "0b11", "0x" + "f" * 60):
+        assert refusal(f"select {other} from orders", **vars(WIDE)) == "characters", "no other spelling is read"
+    for other in ("0x" + "f" * 60, "0b" + "1" * 60, "1_" * 41 + "1", "1" * 41 + "e1"):
+        assert refusal(f"select '{other}'::numeric from orders", **vars(WIDE)) == "number", other
+
+
+def test_a_long_code_can_be_looked_for():
+    """What is compared is no value of the answer: a bar code has 44 digits, and a UUID may read as a number."""
+    code, uuid = "3" * 44, "550e8400-e29b-41d4-a716-446655440000"
+    for text in (code, uuid):
+        for sql in ("select round(avg(total)::numeric, 2) from orders where note = '{}'",
+                    "select total::numeric from orders where note in ('a', '{}')",
+                    "select total::numeric from orders where note not like '{}' and note <> '{}'"):
+            assert asked(sql.replace("{}", text), **vars(WIDE)), sql
+        assert refusal(f"select substr('{text}', 1, 9)::numeric from orders", **vars(WIDE)) == "number"
+        assert refusal(f"select total::numeric from orders where note = '{text}'::text", **vars(WIDE)) == "number"
+    assert asked(f"select substr('{uuid}', 1, 9), total::int from orders", **vars(WIDE)), "nothing is made a number"
+
+
+@pytest.mark.parametrize("made", [
+    "substr('x1e131000', 2)", "substr('x 1e131000', 2, 9)", "substr(lower('X1E131000'), 2)",
+    "to_char(id, '9\"e\"99999')", "to_char(id, 'FM9e99999')", "to_char(date, 'D\"e\"SSSS')", "to_char(date, 'DDeSSSS')",
+    "to_char(date, 'SS\"e+1\"MISS')", "to_char(id, '9\"E\"S99999')", "to_char(id, '\"1e\"99999')"])
+def test_no_long_number_is_made_out_of_a_text(made):
+    for sql in (f"select {made}::numeric from orders", f"select cast({made} as numeric(9, 2)) from orders",
+                f"with w as (select {made} t from orders) select t::numeric from w",
+                f"select t::numeric from (select {made} t from orders) x"):
+        assert refusal(sql, **vars(WIDE)) == "number", sql
+    assert asked(f"select {made} from orders", **vars(WIDE)), "CONTROL: a text alone is as long as it is written"
+
+
+def test_a_format_is_a_text_in_quotes_and_its_words_are_words():
+    for given in ("note", "lower('9')", "'9'::text", "('9')", "coalesce(note, '9')", "(select '9')", "null", "'9', 1"):
+        assert refusal(f"select to_char(id, {given}) from orders") == "pattern", given
+    for given in ("YYYY-MM-DD", "DD \"de\" TMMonth \"de\" YYYY", "DD de Month de YYYY", "FM999G990D00", "9.99EEEE",
+                  "\"Semana\" IW", "\"e\"", "HH24:MI", "\"week \"IW"):
+        assert asked(f"select to_char(coalesce(date, date), '{given}'), total::numeric from orders"), given
+
+
+def test_a_text_has_two_thousand_characters():
+    longest = "x" * 2000
+    for sql in ("select '{}' from orders", "select id from orders where note = '{}'", "select date '{}' from orders",
+                "select id from orders where note like '{}'", "select to_char(id, '{}') from orders"):
+        assert asked(sql.format(longest), **vars(WIDE)) and refusal(sql.format(longest + "x"), **vars(WIDE)) == "text"
+
+
+def test_no_function_makes_a_text_longer_than_the_one_it_is_given():
+    for name in ("repeat", "lpad", "rpad", "format", "string_agg", "array_fill", "generate_series", "array_agg", "concat",
+                 "concat_ws", "replace", "translate", "overlay", "regexp_replace", "power", "exp", "factorial", "to_json",
+                 "row_to_json", "to_number", "quote_literal", "encode"):
+        assert name not in db_tools.FUNCTIONS and refusal(f"select {name}(note, 1) from orders") == "function"
+
+
 # ───────────────────────────── one call the clock cannot stop ─────────────────────────────
 
 @pytest.mark.parametrize("sql", [
@@ -433,7 +518,7 @@ def test_a_star_a_person_would_write_is_let_through(sql):
     "select btrim(coalesce(note, 'a'), 'a') from orders", "select btrim(note, 'a', 'b') from orders"])
 def test_a_text_is_trimmed_of_spaces_and_of_nothing_else(sql):
     """Of each character of the first text, each one of the second is looked at."""
-    assert refusal(sql) == "function"
+    assert refusal(sql) == "trim"
 
 
 def test_the_comma_that_is_refused_is_the_trims_own():
@@ -448,10 +533,10 @@ def test_a_pattern_is_a_text_in_quotes(word):
     for pattern in ("note", "o.note", "btrim(note)", "('%a')", "null", "case when true then '%a' end",
                     "(select note from orders)", "lower(note)", "lower('%a', note)", "coalesce('%a', note)",
                     "upper(lower('%a'))", "5", "all (select note from orders)", "text '%a'"):
-        assert refusal(f"select id from orders o where note {word} {pattern}") == "types", pattern
+        assert refusal(f"select id from orders o where note {word} {pattern}") == "pattern", pattern
     for pattern in ("'%a%'", "lower('%A%')", "upper('%a')", "'%a'::text"):
         assert asked(f"select id from orders o where note {word} {pattern} and id = 1"), pattern
-    assert refusal(f"select note {word}") == "types", "with nothing after it"
+    assert refusal(f"select note {word}") == "pattern", "with nothing after it"
 
 
 @pytest.mark.parametrize("work, most", [
@@ -466,7 +551,7 @@ def test_the_products_of_a_statement_are_counted(work, most):
 def test_a_product_is_counted_each_time_it_is_copied_and_a_star_is_no_product():
     copied = "select id from orders where (total * 2, 1) in ({})"
     assert asked(copied.format(pairs(80)), **vars(WIDE)) and refusal(copied.format(pairs(110)), **vars(WIDE)) == "too_many"
-    stars = ", ".join(["o.*", "count(*)", "count(o.*)"] * 100)
+    stars = ", ".join(["o.*", "count(*)"] * 100)
     assert asked(f"select distinct on (id) *, {stars}, * from orders o", **vars(WIDE))
 
 
@@ -503,9 +588,9 @@ def test_one_list_builds_no_more_than_is_allowed():
 
 
 def test_a_literal_is_copied_whole():
-    text = "'" + "x" * 3000 + "'"
+    text = "'" + "x" * 2000 + "'"
     assert counted(f"select {text} in ({', '.join(['id'] * 10)}) from orders")[1] is None
-    assert counted(f"select {text} in ({', '.join(['id'] * 40)}) from orders")[1] == "too_many"
+    assert counted(f"select {text} in ({', '.join(['id'] * 60)}) from orders")[1] == "too_many"
 
 
 def test_what_a_case_compares_is_copied_into_each_when():
@@ -515,13 +600,13 @@ def test_what_a_case_compares_is_copied_into_each_when():
     assert case(20, text) is None and case(150, text) == "too_many" and case(400, "id") is None
 
 
-def test_a_number_with_an_exponent_is_as_long_as_what_it_stands_for():
-    """Eight characters stand for more than a hundred thousand digits."""
-    for text in ("'1e131000'", "'1E+131000'", "'.5e-1_6000'", "'x1e131000'", "'10e100'", "'1e0100'"):
-        copied = f"select ({text}::numeric + 1, 1) in ({{}}) from orders"
+def test_a_text_that_holds_an_exponent_is_as_long_as_what_it_could_stand_for():
+    """Eight characters stand for more than a hundred thousand digits, and SUBSTR could take them out."""
+    for text in ("'x1e131000'", "'1E+131000x'", "'x.5e-1_6000'", "'10e100 x'", "'x1e0100'"):
+        copied = f"select ({text}, 1) in ({{}}) from orders"
         assert counted(copied.format(pairs(15)))[1] is None, text
         assert counted(copied.format(pairs(40)))[1] == "too_many", text
-    for text in ("'1e99'", "'number 1'", "'e1000'", "'2031-01-02'"):
+    for text in ("'1e40'", "'x1e99'", "'number 1'", "'e1000'", "'2031-01-02'"):
         assert counted(f"select ({text}, 1) in ({pairs(40)}) from orders")[1] is None, text
 
 
