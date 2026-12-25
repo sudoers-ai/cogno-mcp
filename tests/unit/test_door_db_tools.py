@@ -556,30 +556,38 @@ def test_a_row_can_be_compared_and_counted_and_a_table_is_no_value():
     ("select ((id between 1 and 2) between false and true) from orders", None),
     ("select (((id between 1 and 2) between false and true) between false and true) from orders", "nested"),
     ("select (((id in (1, id)) in (true, id = 1)) not in (true, id = 2)) from orders", "nested"),
-    ("select ((id in (1)) or note in ('a')) in (true) from orders", None),
+    ("select ((id in (1)) or note in ('a')) in (true) from orders", "nested"),
+    ("select ((id in (1)) in (true)) from orders", "nested"),
+    ("select (id between 1 and 2) in (true) from orders", "nested"),
+    ("select (id in (1, 2)) between false and true from orders", None),
+    ("select ((id in (1, 2)) between false and true) between false and true from orders", "nested"),
     ("select case when case when case when id between 1 and 2 then 1 end between 1 and 2 then 1 end "
      "between 1 and 2 then 1 end from orders", "nested"),
     ("select id from orders where (id in (1) or id in (2)) and (id in (3)) and total between 1 and 2 "
      "and (note in ('a')) and id in (1, 2) and case when id in (1) then 1 else 2 end = 1 and total in (4)", None),
     ("select sum(case when note in ('a') then 1 else 0 end) between 1 and 9 from orders", None),
     ("select (((id between 1 and 2)::int + 1 between 1 and 2)::int * 2 between 1 and 2) from orders", "nested"),
-], ids=["two", "three", "in", "lower", "case", "side-by-side", "sum", "arithmetic"])
+], ids=["two", "three", "in", "lower", "in-in", "between-in", "in-between", "in-between-between", "case",
+        "side-by-side", "sum", "arithmetic"])
 def test_what_a_database_copies_is_not_copied_over_and_over(sql, code):
-    """``a BETWEEN b AND c`` is read as two comparisons that each hold ``a``."""
+    """``a BETWEEN b AND c`` is read as two comparisons that each hold ``a``, and ``a IN (b, c)`` as one for
+    each item of the list. Nothing that is copied stands on the left of a list; a BETWEEN may hold one."""
     if code is None:
         assert asked(sql)
     else:
         assert refusal(sql) == code
 
 
-TWICE = "((id in (1)) in (true))"
+ONCE = "(id in (1))"
 
 
 @pytest.mark.parametrize("sql", [
     "select (true and id in (1)) in (true) from orders", "select coalesce(id, id in (1)) in (true) from orders",
     "select ((id in (1)) and id in (2)) in (true) from orders"])
 def test_what_is_copied_is_counted_from_nothing_after_a_new_operand(sql):
-    assert asked(sql)
+    """Each holds one copy and not two: a BETWEEN may stand on it, and a list may not."""
+    assert asked(sql.replace("in (true)", "between false and true"))
+    assert refusal(sql) == "nested"
 
 
 def test_a_value_of_any_kind_can_be_compared():
@@ -598,14 +606,36 @@ def test_a_value_of_any_kind_can_be_compared():
     "select case when true then {} else id in (1) end from orders",
     "select 1 from orders o join buyers b on {} join buyers c on id in (1)",
     "select 1 from orders group by {} having id in (1)", "select 1 from orders where {} group by id in (1)",
-    *(f"select {{}} {sign} id in (1) from orders" for sign in ("=", "<>", "!=", "<", ">", "<=", ">=")),
+    "select id between {} and 2 and id in (1) from orders",
 ])
 def test_what_is_copied_ends_where_its_operand_ends(sql):
-    assert asked(sql.format(TWICE))
-    assert refusal(f"select {TWICE} in (true) from orders") == refusal(f"select 1 + {TWICE} in (2) from orders") == "nested"
-    assert refusal(f"select ({TWICE}) in (true) from orders") == "nested"
-    assert refusal(f"select case when {TWICE} then 1 end in (1) from orders") == "nested"
-    assert refusal(f"select not {TWICE} not in (true) from orders") == "nested"
+    assert asked(sql.format(ONCE))
+    assert refusal(f"select {ONCE} in (true) from orders") == refusal(f"select 1 + {ONCE} in (2) from orders") == "nested"
+    assert refusal(f"select ({ONCE}) in (true) from orders") == "nested"
+    assert refusal(f"select case when {ONCE} then 1 end in (1) from orders") == "nested"
+    assert refusal(f"select not {ONCE} not in (true) from orders") == "nested"
+
+
+@pytest.mark.parametrize("sign", ["=", "<>", "!=", "<", ">", "<=", ">="])
+def test_what_is_copied_does_not_end_at_a_comparison(sign):
+    """``a = b IS NULL`` is ``(a = b) IS NULL``: what follows it may copy both sides."""
+    assert refusal(f"select {ONCE} {sign} true is null in (true) from orders") == "nested"
+    assert asked(f"select {ONCE} {sign} (id in (2)) from orders")
+
+
+@pytest.mark.parametrize("sql", [
+    "select note, sum(case when note in ('a', 'b') then 1 else 0 end) n from orders group by note "
+    "having sum(case when note in ('a', 'b') then 1 else 0 end) between 1 and 9",
+    "select city from buyers b where (select count(*) from orders o where o.id = b.id and o.note in ('a', 'b')) "
+    "between 1 and 5 and city not in ('x', 'y')",
+    "select id from orders where id in (select id from buyers where city in ('x', 'y')) and total between 1 and 9",
+    "select id from orders where (id, note) in ((1, 'a'), (2, 'b')) or total * 2 between 1 and id",
+    "select id from orders where id in (" + ", ".join(map(str, range(300))) + ")",
+    "select case when total between 0 and 9 then 'low' when total between 10 and 99 then 'middle' else 'high' end k, "
+    "count(*), sum(total) / count(*) from orders where note is not null and date >= date '2031-01-01' group by 1",
+], ids=["having", "scalar", "in-query", "pairs", "long-list", "ranges"])
+def test_what_a_person_would_ask_is_let_through(sql):
+    assert asked(sql, max_statement_chars=8000, max_terms=400)
 
 
 def test_a_statement_is_as_nested_and_as_large_as_the_host_says():
@@ -614,9 +644,9 @@ def test_a_statement_is_as_nested_and_as_large_as_the_host_says():
     assert asked(deep(8)) and refusal(deep(9)) == "nested" and refusal(deep(2), max_nesting=1) == "nested"
     assert asked("select (id), (id), (id) from orders", max_nesting=1), "side by side is not nested"
     assert refusal("select round(coalesce(id, 1)) from orders", max_nesting=1) == "nested"
-    # every name, every SELECT and every * is one; a number, a word and count(*) are none
+    # every name, value, call, SELECT and * is one; what is counted is the call and not its *
     sql = "select o.id, o.*, 2 * 3, count(*) from orders o where exists (select null)"
-    assert asked(sql, max_terms=9) and refusal(sql, max_terms=8) == "too_many"
+    assert asked(sql, max_terms=13) and refusal(sql, max_terms=12) == "too_many"
     assert refusal("select " + "*, " * 60 + "1 from orders") == "too_many"
 
 
@@ -625,8 +655,9 @@ def test_reading_costs_what_the_statement_is_long():
     bounds = dict(max_statement_chars=100_000, max_nesting=100, max_terms=10_000)
     began = time.process_time()
     for sql in ("select " + "case when " * 9000 + "id from orders", "select (" + "case " * 19000 + ") from orders",
-                "select " + "(" * 99 + "1" + ")" * 99 + "+ 1" * 30000 + " from orders",
-                "select " + "id in (1) and " * 7000 + "true from orders"):
+                "select " + "(" * 99 + "1" + ")" * 99 + "+ 1" * 9900 + " from orders",
+                "select " + "not " * 24000 + "id from orders",
+                "select " + "id in (1) and " * 4900 + "true from orders"):
         assert asked(sql, **bounds)
     assert time.process_time() - began < 5
 

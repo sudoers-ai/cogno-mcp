@@ -19,7 +19,9 @@
   of the link's company. The statement is read word by word and written again: every name goes under a
   prefix that only the listed tables answer to, each table is set apart to the company first, and words,
   functions and types are closed lists. A cast to text is cut to the bytes of the answer, sub-queries are
-  fenced and a whole row is no value, so no text, row or plan doubles at each level. It runs in a
+  fenced and a whole row is no value, so no text, row or plan doubles at each level. What a server copies
+  before it looks at a clock (the left side of `IN` and `BETWEEN`, a sub-query) is counted before the
+  statement is sent, and one that would be too long with its copies written out is refused. It runs in a
   read-only transaction whose mode, timeout, `search_path` (which must be empty) and login are asked before
   it. The agent is answered when the clock ends and a cancelled caller is let go at once, whatever the driver
   does; the connection is then closed over it. `QueryLimits`, the scope and the list have no default, and

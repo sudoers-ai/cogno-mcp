@@ -20,7 +20,8 @@ receives is this module's text.
   in any schema or belongs to a superuser runs nothing.
 * **It is bounded.** Time, rows, bytes, how long, how large and how nested a statement is and how many
   run at once are :class:`QueryLimits`, and none has a default. Rows and bytes are cut IN the
-  database, and no text, row or plan the agent can write doubles at each step.
+  database, no text, row or plan the agent can write doubles at each step, and what a server copies
+  before it looks at a clock is counted here, before the statement is sent.
 * **The caller is answered on the clock.** When it ends, or when the call is cancelled, the answer
   does not wait for the driver or for the server: the statement is abandoned, its place is given to
   the next one, and its connection is closed.
@@ -235,7 +236,7 @@ class QueryLimits:
     max_statement_chars: int
     max_concurrent: int         #: statements that run at once; a further one waits, on its own clock
     max_nesting: int            #: parentheses open at once, a function's and a sub-query's alike
-    max_terms: int              #: names, SELECTs and ``*`` in one statement, all together
+    max_terms: int              #: names, values, calls, SELECTs and ``*`` in one statement, all together
 
     def __post_init__(self) -> None:
         for each in fields(self):
@@ -293,15 +294,23 @@ def _tokens(sql: Any, limits: QueryLimits) -> "list[tuple[str, str]]":
 #: A parenthesis after one of these holds a list, and its commas make no row.
 _LISTS = FUNCTIONS | frozenset("over filter by using on cast exists coalesce nullif greatest least".split())
 _COMPARES = frozenset(("=", "<>", "!=", "<", ">", "<=", ">="))
+#: The words that are a value by themselves.
+_VALUES = frozenset("null true false current_date current_timestamp".split())
 _JOINS = frozenset(("join", "inner", "cross", "left", "right", "full", "outer"))
-#: A left side of BETWEEN or IN ends where one of these stood, looking back.
-_NEW_OPERAND = _COMPARES | frozenset(
-    ", and or select where when then else on having by".split())
+#: A left side of BETWEEN or IN ends where one of these stood, looking back. No sign of comparison is
+#: here, nor the AND of a BETWEEN: ``a = b IS NULL IN (c)`` is read as ``((a = b) IS NULL) IN (c)``.
+_NEW_OPERAND = frozenset(", and or select where when then else on having by".split())
 _CLAUSE_ENDS = frozenset("where group having order limit offset union intersect except".split())
 #: What the reader remembers of a token that is not a word or a sign of the statement.
 _A_NAME, _A_VALUE, _A_TYPE = "a name", "a value", "a type"
-#: How many BETWEEN and IN may stand one on the left side of another (see ``_Level.copies``).
-_MAX_COPIED = 2
+#: How many BETWEEN and IN may stand one on the left side of another (see ``_Level.copies``). A BETWEEN
+#: makes two copies whatever is written in it, so it may stand on one more: ``sum(case when a in (1, 2)
+#: then 1 end) between 1 and 9`` is a plain question.
+_MAX_COPIED = 1
+#: How long, in characters, a statement may be once every copy the server makes is written out
+#: (``_Reader.written_out``). A copy costs a server some hundred bytes a character, so this is some ten
+#: megabytes. It is the ceiling of ``max_statement_chars``: a statement that copies nothing always fits.
+_MAX_WRITTEN_OUT = _CEILINGS["max_statement_chars"]
 
 
 @dataclass
@@ -320,6 +329,12 @@ class _Level:
     #: of ``a``. This is how many deep such copies are in the operand being read…
     copies: int = 0
     deepest: int = 0            #: …and in this whole level.
+    between: bool = False       #: a BETWEEN waits for the AND of its own
+    items: int = 1              #: what the commas of this level separate
+    depth: int = 1              #: the queries around: a planner copies each one whole before it reads it
+    #: The characters, with the copies written out, of the operand being read…
+    operand: int = 0
+    built: int = 0              #: …and of the level before it.
 
     @property
     def naming(self) -> bool:
@@ -328,10 +343,14 @@ class _Level:
 
 
 class _Reader:
-    """The statement in this module's words. One pass; each token is looked at once."""
+    """The statement in this module's words. One pass; each token is looked at once.
 
-    def __init__(self, listed: "frozenset[str]", limits: QueryLimits) -> None:
-        self._listed, self._limits = listed, limits
+    ``written_out`` is what the server has to build before it runs anything, in characters: every one the
+    agent wrote, once for each query around it and once more for each copy of the operand it is in."""
+
+    def __init__(self, tables: "Sequence[ReadableTable]", limits: QueryLimits) -> None:
+        self._listed = frozenset(name for table in tables for name in (table.name, *table.columns))
+        self._limits = limits
         self.out: "list[str]" = []
         self.tables: "set[str]" = set()         # every name that stood where a table's does
         self._levels = [_Level("statement")]
@@ -340,10 +359,12 @@ class _Reader:
         self._ended = False                     # did a value, or a table, end just before?
         self._type_next = False
         self._item = ""                         # what stood before the last name
+        self.written_out = 0
 
     def read(self, tokens: "list[tuple[str, str]]") -> str:
         for at, (kind, text) in enumerate(tokens):
             after_kind, after = tokens[at + 1] if at + 1 < len(tokens) else ("", "")
+            self._levels[-1].operand += len(text) * self._levels[-1].depth
             if self._type_next and text not in _TYPES:
                 raise QueryRefused("type")
             if kind == "string":
@@ -352,8 +373,10 @@ class _Reader:
                     text.encode("utf-8")
                 except UnicodeEncodeError:
                     raise QueryRefused("characters") from None
+                self._count()
                 self._write(text.replace("%", "%%"), _A_VALUE, ended=True)
             elif kind == "number":
+                self._count()
                 self._write(text, _A_VALUE, ended=True)
             elif kind == "sign":
                 self._sign(text, after)
@@ -363,6 +386,9 @@ class _Reader:
             raise QueryRefused("type")
         if self._open:
             raise QueryRefused("parentheses")
+        self.written_out = sum(level.built + level.operand for level in self._levels)
+        if self.written_out > _MAX_WRITTEN_OUT:
+            raise QueryRefused("too_many")
         return " ".join(self.out)
 
     def _write(self, text: str, said: str, *, ended: bool = False) -> None:
@@ -374,19 +400,23 @@ class _Reader:
         if self._terms > self._limits.max_terms:
             raise QueryRefused("too_many")
 
+    def _new_operand(self, level: _Level) -> None:
+        level.built += level.operand
+        level.copies = level.operand = 0
+
     # — signs
 
     def _sign(self, text: str, after: str) -> None:
         level = self._levels[-1]
-        if text in _NEW_OPERAND:
-            level.copies = 0
         if text == "(":
             self._opening(level, after)
         elif text == ")":
             self._closing(after)
             return
         elif text == ",":
+            self._new_operand(level)
             level.condition = False
+            level.items += 1
             if level.kind == "group" and not level.query:
                 level.row = True
         elif text == "." and self._before != _A_NAME:
@@ -411,7 +441,9 @@ class _Reader:
             kind = "in"
         else:
             kind = "group"
-        self._levels.append(_Level(kind, opener, clause, query=kind == "query", cast=opener == "cast"))
+        self._levels.append(_Level(kind, opener, clause, query=kind == "query", cast=opener == "cast",
+                                   # two at once may be a query made of queries
+                                   depth=level.depth + (after in ("select", "with", "("))))
 
     def _closing(self, after: str) -> None:
         while self._levels[-1].kind == "case":              # never ended: the database will say so
@@ -437,6 +469,9 @@ class _Reader:
         parent = self._levels[-1]
         parent.copies = max(parent.copies, level.deepest)
         parent.deepest = max(parent.deepest, level.deepest)
+        if level.kind == "in":
+            parent.operand *= level.items
+        parent.operand += level.built + level.operand
         return level
 
     def _star(self, level: _Level, after: str) -> None:
@@ -465,6 +500,7 @@ class _Reader:
         elif after == "(":
             if text not in FUNCTIONS or not plain:
                 raise QueryRefused("word" if text in _REFUSED_WORDS else "function")
+            self._count()
             self._write(f"pg_catalog.{text}", text)
         elif (text in _REFUSED_WORDS and text not in self._listed) or len(text) > _MAX_WORD:
             raise QueryRefused("word" if text in _REFUSED_WORDS else "characters")
@@ -504,18 +540,25 @@ class _Reader:
         return after == "(" and not level.naming            # EXISTS, COALESCE, NULLIF, GREATEST, LEAST
 
     def _keyword(self, level: _Level, word: str, after: str) -> None:
-        said, ended = word.upper(), word in ("null", "true", "false", "current_date", "current_timestamp")
+        said, ended = word.upper(), word in _VALUES
+        if ended:
+            self._count()
         if word in ("in", "between"):
             level.copies += 1
-            if level.copies > _MAX_COPIED:
+            if level.copies > _MAX_COPIED + (word == "between"):
                 raise QueryRefused("nested")
             level.deepest = max(level.deepest, level.copies)
+            if word == "between":
+                level.between = True
+                level.operand *= 2
+        elif word == "and" and level.between:
+            level.between = False
         elif word in _NEW_OPERAND:
-            level.copies = 0
+            self._new_operand(level)
         if word == "not":
             ended = self._ended                             # ``a NOT BETWEEN``: ``a`` still ended
         elif word == "case":
-            self._levels.append(_Level("case", cast=level.cast))
+            self._levels.append(_Level("case", cast=level.cast, depth=level.depth))
         elif word == "end":
             ended = True
             if level.kind == "case":
@@ -554,7 +597,7 @@ def scoped_query(sql: Any, *, scope: str, tables: "Sequence[ReadableTable]",
     without case, as a database reads an unquoted name.
     """
     _check_scope(scope)
-    reader = _Reader(frozenset(name for table in tables for name in (table.name, *table.columns)), limits)
+    reader = _Reader(tables, limits)
     asked = reader.read(_tokens(sql, limits))
     used = [table for table in tables if table.name in reader.tables]
     if not used:
