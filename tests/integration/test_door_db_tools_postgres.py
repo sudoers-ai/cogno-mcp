@@ -1,0 +1,298 @@
+"""The database tools of the door against a real PostgreSQL (``cogno_mcp.door.db_tools``).
+
+The unit tests prove what is sent; this file proves what a server does with it. It is skipped unless
+``COGNO_MCP_TEST_DB_DSN`` is set, and it wants a DISPOSABLE server::
+
+    COGNO_MCP_TEST_DB_DSN="host=127.0.0.1 port=5432 user=postgres dbname=cogno_mcp_door_test" \\
+        python -m pytest tests/integration/test_door_db_tools_postgres.py
+
+* The database has to be named exactly ``cogno_mcp_door_test``, in the DSN and by the server's own
+  word: any other is refused before anything is created.
+* The login has to be a superuser of that server. The tools refuse a superuser (one test shows it), so
+  the others run as ``pg_monitor``, a role every PostgreSQL has: no role is created.
+* Everything lives in one schema with a name of its own, which is the only thing dropped at the end.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+import time
+import uuid
+
+import pytest
+
+from cogno_mcp.door import DatabaseTools, DoorCall, QueryLimits, ReadableTable, db_tools
+from cogno_mcp.door.db_tools import DB_QUERY, ScopedQuery, scoped_query
+
+DSN_VARIABLE = "COGNO_MCP_TEST_DB_DSN"
+DATABASE = "cogno_mcp_door_test"
+READER = "pg_monitor"
+DSN = os.environ.get(DSN_VARIABLE, "")
+
+pytestmark = pytest.mark.skipif(not DSN, reason=f"{DSN_VARIABLE} is not set")
+# Asked to run, a missing driver is an error and not a skip.
+psycopg = importlib.import_module("psycopg") if DSN else pytest.importorskip("psycopg")
+
+#: Each is a word of the reader's that PostgreSQL also takes for the name of a table.
+WORDS = ("filter", "by", "over", "partition", "between", "exists", "coalesce", "nullif", "greatest", "least")
+
+
+def throwaway(dsn):
+    """The DSN, if it names the disposable database and no other. The message never quotes it."""
+    try:
+        said = {each.keyword: each.val for each in psycopg.pq.Conninfo.parse(dsn.encode())}
+    except psycopg.Error:
+        said = {}
+    if said.get(b"dbname") != DATABASE.encode():
+        raise RuntimeError(f"refused: {DSN_VARIABLE} has to name the database {DATABASE!r}, exactly")
+    return dsn
+
+
+@pytest.fixture(scope="module")
+def admin():
+    with psycopg.connect(throwaway(DSN), autocommit=True) as conn:
+        name, superuser = conn.execute(
+            "SELECT current_database(), (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)").fetchone()
+        if name != DATABASE or superuser is not True:
+            raise RuntimeError(f"refused: this wants the superuser of a server whose database is {DATABASE!r}")
+        yield conn
+
+
+@pytest.fixture(scope="module")
+def schema(admin):
+    name = f"door_{uuid.uuid4().hex[:12]}"
+    admin.execute(f'CREATE SCHEMA "{name}"')
+    try:
+        admin.execute(f"""
+            CREATE TABLE "{name}".orders (id integer, company text, note text, total numeric, placed date);
+            INSERT INTO "{name}".orders VALUES (1, 'acme', 'QUARTZ', 10.50, '2031-01-02'),
+                                               (2, 'globex', 'FELDSPAR', 20, '2031-01-03'),
+                                               (3, NULL, 'OPAL', 30, NULL);
+            CREATE TABLE "{name}".parts (id integer, company text);
+            INSERT INTO "{name}".parts SELECT n, 'acme' FROM generate_series(1, 1000) n;
+            INSERT INTO "{name}".parts SELECT n, 'globex' FROM generate_series(1001, 1010) n;
+            GRANT USAGE ON SCHEMA "{name}" TO {READER}""")
+        for word in WORDS:
+            admin.execute(f'CREATE TABLE "{name}"."{word}" (id integer, company text)')
+            admin.execute(f'INSERT INTO "{name}"."{word}" VALUES (77, \'globex\')')
+        # DELETE too: what stops it below is the transaction and not a missing privilege
+        admin.execute(f'GRANT SELECT, DELETE ON ALL TABLES IN SCHEMA "{name}" TO {READER}')
+        yield name
+    finally:
+        admin.execute(f'DROP SCHEMA "{name}" CASCADE')
+
+
+def limits(**changes):
+    return QueryLimits(**{**dict(timeout_ms=5000, max_rows=3, max_bytes=900, max_cell_chars=1000, max_nesting=40,
+                                 max_statement_chars=8000, max_concurrent=1, max_terms=400), **changes})
+
+
+def listed(schema):
+    return (ReadableTable("orders", {"id": "integer", "note": "text", "total": "numeric", "placed": "date"},
+                          scope_column="company", schema=schema),
+            ReadableTable("parts", {"id": "integer"}, scope_column="company", schema=schema))
+
+
+def reader(schema, *, app="door-test", autocommit=False, superuser=False, path=None, settings=()):
+    """``connect``: a login that looks names up in the schema of the tests, unless told otherwise.
+    ``settings`` are statements it runs first, for the whole session."""
+    options = f"-c search_path={schema if path is None else path}"
+
+    async def connect(company):
+        conn = await psycopg.AsyncConnection.connect(throwaway(DSN), autocommit=True, application_name=app,
+                                                     options=options)
+        if not superuser:
+            await conn.execute(f"SET SESSION AUTHORIZATION {READER}")
+        for each in settings:
+            await conn.execute(each)
+        await conn.set_autocommit(autocommit)
+        return conn
+    return connect
+
+
+async def _no_route(*_a, **_k):
+    raise AssertionError("the database tools call no route")
+
+
+async def ask(schema, sql, *, bounds=None, company="acme", **how):
+    tools = DatabaseTools(connect=reader(schema, **how), tables=listed(schema), limits=bounds or limits(),
+                          enabled=lambda call: True)
+    opened = await tools.open(DoorCall(link="link-1", identity="person-1", tenant_id=company, role="MANAGER",
+                                       local=True, request=_no_route))
+    return await opened.call(DB_QUERY, {"sql": sql})
+
+
+async def rows(schema, sql, **how):
+    answer = await ask(schema, sql, **how)
+    assert answer.is_error is False, answer.text
+    return json.loads(answer.text)["rows"]
+
+
+def explained(admin, schema, sql, options, **changes):
+    """The plan of the text that is SENT for ``sql``, as PostgreSQL gives it in JSON."""
+    query = scoped_query(sql, scope="acme", tables=listed(schema), limits=limits(**changes))
+    with psycopg.ClientCursor(admin) as cur:
+        cur.execute(f"EXPLAIN ({options}, FORMAT JSON) {query.sql}", query.params)
+        return cur.fetchone()[0][0]
+
+
+def nodes(plan):
+    yield plan
+    for child in plan.get("Plans", ()):
+        yield from nodes(child)
+
+
+# ───────────────────────────── the guard ─────────────────────────────
+
+@pytest.mark.parametrize("dsn", [
+    "", "host=127.0.0.1", "dbname=postgres", "dbname=cogno_mcp_door_test2", "dbname=COGNO_MCP_DOOR_TEST",
+    "postgresql://reader@127.0.0.1/", "postgresql://reader@127.0.0.1/other", "service=other", "not a dsn"])
+def test_any_other_database_is_refused(dsn):
+    with pytest.raises(RuntimeError, match="refused") as refused:
+        throwaway(dsn)
+    assert not dsn or dsn not in str(refused.value)
+    assert throwaway(f"host=127.0.0.1 dbname={DATABASE}")
+
+
+# ───────────────────────────── whose rows, and which tables ─────────────────────────────
+
+async def test_a_whole_table_is_the_rows_of_the_company(schema):
+    assert await rows(schema, "select * from orders") == [[1, "QUARTZ", "10.50", "2031-01-02"]]
+    assert await rows(schema, "select id from orders", company="globex") == [[2]]
+    assert await rows(schema, "select id from orders", company="nobody") == []
+
+
+def test_a_condition_of_the_agents_is_evaluated_over_the_companys_rows_only(admin, schema):
+    plan = explained(admin, schema, "select id from orders where note like 'FELDSPAR%' and id < 7", "VERBOSE")["Plan"]
+    holds = [node for node in nodes(plan) if "FELDSPAR" in json.dumps({**node, "Plans": None})]
+    assert holds and {node["Node Type"] for node in holds} == {"CTE Scan"}
+    table, = [node for node in nodes(plan) if node.get("Relation Name") == "orders"]
+    assert "acme" in table["Filter"] and "FELDSPAR" not in table["Filter"] and "7" not in table["Filter"]
+
+
+@pytest.mark.parametrize("word", WORDS)
+async def test_a_word_of_the_language_is_not_a_table(schema, word):
+    """The table exists, and the login of this connection looks names up in its schema."""
+    answer = await ask(schema, f"select o.id, f.* from orders o cross join {word} f")
+    assert answer.is_error and answer.detail["code"] == "unknown_name", answer.text
+    async with await reader(schema)("acme") as conn:        # CONTROL: PostgreSQL does read the word as the table
+        assert await (await conn.execute(f"SELECT f.id FROM {word} f")).fetchall() == [(77,)]
+
+
+# ───────────────────────────── the session ─────────────────────────────
+
+@pytest.mark.parametrize("path", [None, '""'], ids=["a-schema", "no-schema"])
+async def test_a_connection_that_commits_by_itself_runs_nothing_even_if_it_is_read_only(schema, path):
+    at_home = ("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", "SET statement_timeout = 5000")
+    answer = await ask(schema, "select id from orders", autocommit=True, path=path, settings=at_home)
+    assert answer.detail == {"code": "session", "error": "SessionCheck"}
+    assert await rows(schema, "select id from orders", path=path, settings=at_home) == [[1]], "CONTROL: a transaction"
+
+
+async def test_a_superuser_runs_nothing(schema):
+    answer = await ask(schema, "select id from orders", superuser=True)
+    assert answer.detail == {"code": "session", "error": "SessionCheck"}
+
+
+async def test_a_write_in_the_prepared_session_is_refused_by_the_server(schema, admin, monkeypatch):
+    """The reader is taken out, and the login has the privilege: what is left is the transaction (25006)."""
+    async with await reader(schema)("acme") as conn:        # CONTROL: it can delete in an ordinary transaction
+        assert (await conn.execute(f'DELETE FROM "{schema}".orders')).rowcount == 3
+        await conn.rollback()
+    raw = ScopedQuery(sql=f'DELETE FROM "{schema}".orders', params=(), tables=("orders",))
+    monkeypatch.setattr(db_tools, "scoped_query", lambda *_a, **_k: raw)
+    answer = await ask(schema, "select id from orders")
+    assert answer.detail == {"code": "not_allowed", "error": "ReadOnlySqlTransaction"}
+    assert admin.execute(f'SELECT count(*) FROM "{schema}".orders').fetchone() == (3,)
+
+
+# ───────────────────────────── what it can cost ─────────────────────────────
+
+async def test_the_order_is_kept_when_the_rows_are_cut(schema):
+    answer = await ask(schema, "select id from parts order by id desc")
+    said = json.loads(answer.text)
+    assert said["rows"] == [[1000], [999], [998]] and said["cut"] is True
+    assert await rows(schema, "select id from (select id from parts order by id desc limit 5) t order by id") == [
+        [996], [997], [998]]
+
+
+async def test_a_product_of_tables_ends_on_the_clock_and_leaves_nothing_behind(schema, admin):
+    app = f"door-{uuid.uuid4().hex[:8]}"
+    began = time.monotonic()
+    answer = await ask(schema, "select count(*) from parts a, parts b, parts c, parts d where a.id + b.id > c.id + d.id",
+                       bounds=limits(timeout_ms=200), app=app)
+    assert answer.detail["code"] == "timeout" and time.monotonic() - began < 1
+    ends = time.monotonic() + 5
+    while (left := admin.execute("SELECT count(*) FROM pg_stat_get_activity(NULL) WHERE application_name = %s",
+                                 (app,)).fetchone()[0]) and time.monotonic() < ends:
+        await asyncio.sleep(0.05)
+    assert left == 0
+
+
+@pytest.mark.parametrize("levels", [16, 18, 20])
+async def test_a_text_inside_a_text_is_never_longer_than_the_answer(schema, levels):
+    """Without the cut the quotes double each time: at twenty levels, a million characters and more."""
+    value = "(1,1)::text"
+    for _ in range(levels):
+        value = f"({value},1)::text"
+    began = time.monotonic()
+    assert await rows(schema, f"select length({value}) from orders") == [[900]]
+    assert time.monotonic() - began < 2
+
+
+@pytest.mark.parametrize("shape", ["sub-queries", "with"])
+def test_the_planner_does_not_multiply_what_is_nested(admin, schema, shape):
+    def statement(levels):
+        if shape == "with":
+            steps = ["x0 as (select id a from orders)"]
+            steps += [f"x{at} as (select a + a a from x{at - 1})" for at in range(1, levels + 1)]
+            return f"with {', '.join(steps)} select a from x{levels}"
+        sql = "select id a from orders"
+        for at in range(levels):
+            sql = f"select a + a a from ({sql}) t{at}"
+        return sql
+
+    def cost(levels):
+        plans = [explained(admin, schema, statement(levels), "VERBOSE, SUMMARY") for _ in range(3)]
+        return min(plan["Planning Time"] for plan in plans), len(json.dumps(plans[0]["Plan"]))
+    (few_ms, few_long), (many_ms, many_long) = cost(10), cost(16)
+    assert many_long < 3 * few_long, "sixteen levels, unfenced, are 64 times the ten"
+    assert many_ms < 6 * few_ms + 25
+
+
+# ───────────────────────────── the server's words, and ours ─────────────────────────────
+
+async def test_an_error_does_not_say_the_value_it_met(schema, caplog):
+    answer = await ask(schema, "select cast(note as integer) from orders")
+    assert answer.detail == {"code": "types", "error": "InvalidTextRepresentation"}
+    assert "QUARTZ" not in answer.text and "QUARTZ" not in caplog.text
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("select count(*), sum(total), max(placed) from orders", [[1, "10.50", "2031-01-02"]]),
+    ("with x as (select id, total * 2 t from orders) select x.id, t from x where t between 1 and 100", [[1, "21.00"]]),
+    ("select o.id from orders o left outer join parts p on p.id = o.id and p.id in (1, 2) where p.id is not null", [[1]]),
+    ("select a.id from (orders a join parts b using (id)) cross join (select 1 one) c", [[1]]),
+    ("select id from orders union all (select id from parts where id = 5) order by id desc", [[5], [1]]),
+    ("select x.id from ((select id from orders) union (select id from orders) order by id) x", [[1]]),
+    ("select id from orders where (id, note) in (select id, 'QUARTZ' from parts)", [[1]]),
+    ("select id from orders where (id, note) not in ((1, 'a'), (2, 'b')) and (id, 1) = (1, 1)", [[1]]),
+    ("select id from orders o where exists (select 1 from parts p where p.id = o.id) and id = any (select 1)", [[1]]),
+    ("select id from orders where placed is not distinct from date '2031-01-02'", [[1]]),
+    ("select distinct on (o.id) o.* from orders o order by o.id", [[1, "QUARTZ", "10.50", "2031-01-02"]]),
+    ("select count(o.*), count(distinct (id, note)) from orders o", [[1, 1]]),
+    ("select case note when 'QUARTZ' then coalesce(null, 'yes') else 'no' end as filter from orders", [["yes"]]),
+    ("select id, row_number() over (partition by id order by id), count(*) filter (where id > 0) over () from orders",
+     [[1, 1, 1]]),
+    ("select id::text, cast(total as numeric(9, 1)), total::int % 3 from orders", [["1", "10.5", 2]]),
+    ("select greatest(id, 5), least(id, 5), nullif(id, 1), not (id = 1), -id from orders", [[5, 1, None, False, -1]]),
+    ("select to_char(date_trunc('month', placed + interval '40 days'), 'YYYY-MM') from orders", [["2031-02"]]),
+    ("select id from orders where note ilike 'qu%' and note not like '%50%%' limit 1 offset 0", [[1]]),
+    ("select (select max(id) from parts) from orders group by id having count(*) > 0", [[1000]]),
+], ids=["aggregates", "with", "outer-join", "parentheses", "union", "union-inside", "row-in", "rows", "exists", "distinct-from",
+        "distinct-on", "count-rows", "case", "windows", "casts", "calls", "dates", "like", "scalar"])
+async def test_what_the_reader_writes_is_read_by_the_server(schema, sql, expected):
+    assert await rows(schema, sql) == expected

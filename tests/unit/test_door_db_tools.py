@@ -2,7 +2,8 @@
 
 No database here. ``Fake`` records what a connection is sent and the mode it is in when it arrives,
 and it does what a server does with a write: refuses it in a read-only transaction, keeps it
-otherwise. Whether a real server accepts the text that is composed is not proven by this file.
+otherwise. What a real server does with the text that is composed is
+``tests/integration/test_door_db_tools_postgres.py``.
 """
 
 from __future__ import annotations
