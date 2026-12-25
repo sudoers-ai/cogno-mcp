@@ -14,7 +14,7 @@ from cogno_mcp.door.requests import (
     DECISION_REFUSALS, ITEM_RESULTS, MAX_REASON_CHARS, PROPOSE_REFUSALS, STATUSES, TRANSITIONS,
     AgentRequest, AgentRequestItem, AgentRequestLimits, AgentRequestRules,
     DecisionOutcome, InMemoryAgentRequestStore, clean_reason, request_state, settle)
-from tests.unit.agent_requests_contract import (
+from tests.unit.door_requests_contract_test import (
     DAY, FRIEND, HOLDER, HOUR, MIN, RULES, T0, UNSEEN, AgentRequestsContract, ask, change, file, note,
     timer, visible)
 

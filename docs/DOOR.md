@@ -135,5 +135,5 @@ Implement `AgentRequestStore` with the pure functions the in-memory store uses (
 `check_done`, `clean_reason`, `decision_refusal`, `pick_items`, `over_send_ceiling`, `settle`,
 `request_state`), so the two cannot differ on a rule. Each move is one conditional `UPDATE … WHERE
 status = …`, whose row lock picks the winner; `propose` and `approve` also **count** the company's rows
-before writing, so they need a lock per company. `tests/unit/agent_requests_contract.py` is the
+before writing, so they need a lock per company. `tests/unit/door_requests_contract_test.py` is the
 contract, written to run over any store: subclass it, supply a `store` built with its `RULES`.
