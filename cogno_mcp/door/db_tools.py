@@ -326,6 +326,11 @@ _JOINS = frozenset(("join", "inner", "cross", "left", "right", "full", "outer"))
 #: here, nor the AND of a BETWEEN: ``a = b IS NULL IN (c)`` is read as ``((a = b) IS NULL) IN (c)``.
 _NEW_OPERAND = frozenset(", and or select where when then else on having by".split())
 _CLAUSE_ENDS = frozenset("where group having order limit offset union intersect except".split())
+_SETS = frozenset(("union", "intersect", "except"))
+#: Those that may follow a query in parentheses.
+_AFTER_A_QUERY = _SETS | {"order", "limit", "offset"}
+#: What may stand before a parenthesis that holds a table's place in a FROM.
+_BEFORE_A_TABLE = frozenset(("from", ",", "join", "("))
 #: The most digits of a number the agent writes, and its largest exponent…
 _MAX_DIGITS = 40
 #: …and the most characters of a text. Who reads the tables of a company needs no more, and a value is what the
@@ -406,6 +411,12 @@ class _Level:
     query: bool = False
     offset: bool = False        #: the query says its own OFFSET
     cast: bool = False
+    #: What the parenthesis can hold, where it may not hold just anything: a query, or a join too. PostgreSQL
+    #: reads none around one table, so it is refused here, and is not the database's to refuse.
+    must: "tuple[str, ...]" = ()
+    said: int = 0               #: the words and signs of this level, its own ``)`` among them…
+    held: str = ""              #: …what the last parenthesis inside it held (a query, a join)…
+    joined: bool = False        #: …and whether a JOIN is one of its words
     row: bool = False           #: a list of values that is no call's and no clause's: a row
     #: A database reads ``a BETWEEN b AND c`` and ``a IN (b, c)`` as comparisons that each hold a copy
     #: of ``a``. This is how many deep such copies are in the operand being read…
@@ -466,6 +477,7 @@ class _Reader:
     def read(self, tokens: "list[tuple[str, str]]") -> str:
         for at, (kind, text) in enumerate(tokens):
             (after_kind, after), (_, then) = (tokens[at + 1:at + 3] + [("", "")] * 2)[:2]
+            self._levels[-1].said += 1
             self._add(self._levels[-1], len(text) * self._levels[-1].depth)
             if self._type_next and text not in _TYPES:
                 raise QueryRefused("type")
@@ -580,6 +592,8 @@ class _Reader:
         elif text == ",":
             if level.opener == "btrim":
                 raise QueryRefused("trim")
+            if level.must and not level.query:
+                raise QueryRefused("parentheses")           # ``from (a, b)``: neither a join nor a query
             self._new_operand(level)
             level.condition = False
             level.items += level.kind == "in" or level.clause == "select"
@@ -617,9 +631,18 @@ class _Reader:
             kind = "in"
         else:
             kind = "group"
+        must: "tuple[str, ...]" = ()
+        if opener in _SETS or opener in ("all", "distinct") and self._before_that in _SETS:
+            must = ("query",)
+        elif kind == "tables":
+            must = ("query",) if level.clause == "with" else ("query", "join")
+        if kind in ("query", "tables") and level.naming and level.clause == "from" and (
+                opener not in _BEFORE_A_TABLE):
+            raise QueryRefused("parentheses")
         # the first of a GROUP BY (a, b) was counted with its BY, and that of a DISTINCT ON was not
         sorting = kind == "list" and (opener == "by" or (opener, self._before_that) == ("on", "distinct"))
         self._levels.append(_Level(kind, opener, clause, query=kind == "query", cast=opener == "cast",
+                                   must=must,
                                    sorting=sorting, keys=sorting and opener == "on",
                                    # two at once may be a query made of queries
                                    depth=level.depth + (after in ("select", "with", "(")) + (opener == "not")))
@@ -630,7 +653,13 @@ class _Reader:
         if len(self._levels) == 1:
             raise QueryRefused("parentheses")
         self._open -= 1
-        level = self._leave()
+        level = self._levels[-1]
+        # with two words, its own parenthesis is all there is around another, which says what it holds
+        holds = "query" if level.query else "join" if level.joined else level.held if level.said == 2 else ""
+        if level.must and holds not in level.must:
+            raise QueryRefused("parentheses")
+        self._leave()
+        self._levels[-1].held = holds
         self._exists -= level.opener == "exists"
         parent = self._levels[-1]
         if level.row and (after == "::" or not (
@@ -797,10 +826,14 @@ class _Reader:
             level.condition = word == "on"
             self._full += word == "full"
             self._joins += word == "join"
+            level.joined = level.joined or word == "join"
             level.outer += word in ("left", "right", "full")
             if self._joins > _MAX_JOINS:
                 raise QueryRefused("joins")
         elif word in _CLAUSE_ENDS:
+            if level.must and not level.query and (
+                    (level.said, level.held) != (2, "query") or word not in _AFTER_A_QUERY):
+                raise QueryRefused("parentheses")           # ``(a where …)``, ``(a union select …)``
             level.clause = ""
             level.offset = level.offset or word == "offset"
             level.query = level.query or level.kind in ("group", "tables", "in")
