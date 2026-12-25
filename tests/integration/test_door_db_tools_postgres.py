@@ -75,6 +75,8 @@ def schema(admin):
             CREATE TABLE "{name}".parts (id integer, company text);
             INSERT INTO "{name}".parts SELECT n, 'acme' FROM generate_series(1, 1000) n;
             INSERT INTO "{name}".parts SELECT n, 'globex' FROM generate_series(1001, 1010) n;
+            CREATE TABLE "{name}".sizes (id integer, company text, few text, many text);
+            INSERT INTO "{name}".sizes VALUES (1, 'acme', '1e60000', '1e130000'), (2, 'acme', '1e60000', '1e130000');
             GRANT USAGE ON SCHEMA "{name}" TO {READER}""")
         for word in WORDS:
             admin.execute(f'CREATE TABLE "{name}"."{word}" (id integer, company text)')
@@ -94,7 +96,8 @@ def limits(**changes):
 def listed(schema):
     return (ReadableTable("orders", {"id": "integer", "note": "text", "total": "numeric", "placed": "date"},
                           scope_column="company", schema=schema),
-            ReadableTable("parts", {"id": "integer"}, scope_column="company", schema=schema))
+            ReadableTable("parts", {"id": "integer"}, scope_column="company", schema=schema),
+            ReadableTable("sizes", {"id": "integer", "few": "text", "many": "text"}, scope_column="company", schema=schema))
 
 
 def reader(schema, *, app="door-test", autocommit=False, superuser=False, path=None, settings=()):
@@ -233,14 +236,11 @@ async def test_a_product_of_tables_ends_on_the_clock_and_leaves_nothing_behind(s
     assert left == 0
 
 
-@pytest.mark.parametrize("levels", [16, 18, 20])
-async def test_a_text_inside_a_text_is_never_longer_than_the_answer(schema, levels):
-    """Without the cut the quotes double each time: at twenty levels, a million characters and more."""
-    value = "(1,1)::text"
-    for _ in range(levels):
-        value = f"({value},1)::text"
+@pytest.mark.parametrize("value", ["round(id, 1000)", "round(id, 2000)", "many::numeric"])
+async def test_a_number_as_a_text_is_never_longer_than_the_answer(schema, value):
+    """A few characters write a number with two thousand zeros after its point, or with what a table holds."""
     began = time.monotonic()
-    assert await rows(schema, f"select length({value}) from orders") == [[900]]
+    assert await rows(schema, f"select length({value}::text) from sizes where id = 1") == [[900]]
     assert time.monotonic() - began < 2
 
 
@@ -329,19 +329,40 @@ def doubled(levels):
     return f"with {withs} select count(*) from {names[-1]}"
 
 
+def nested_left(joins, at=0):
+    """The last table is inside all the others, and each condition is an outer join's."""
+    if at == joins:
+        return f"parts p{at}"
+    return f"parts p{at} left join ({nested_left(joins, at + 1)}) on p{at}.id = p{at + 1}.id and (p{at + 1}.id > 0 or p{at}.id = 1)"
+
+
 HOSTILE = {
     "list-on-list": (f"select (({long_sum(300)}, 1) in ({pairs(300)})::int, 1) in ({pairs(300)}) from parts", "nested"),
     "long-list": (f"select ({long_sum(900)}, 1) in ({pairs(400)}) from parts", "too_many"),
     "null-links": (f"select id between 1 and 2{NULL_LINK * 200} from parts", "nested"),
-    "long-literal": (f"select '{'x' * 4000}' in ({', '.join(['id'] * 400)}) from parts", "too_many"),
-    "trim": ("select btrim(note, note) from orders", "function"),
-    "pattern": ("select id from orders where note like substr(note, 2)", "types"),
+    "long-literal": (f"select '{'x' * 2000}' in ({', '.join(['id'] * 400)}) from parts", "too_many"),
+    "longer-literal": (f"select '{'x' * 2001}' from parts", "text"),
+    "trim": ("select btrim(note, note) from orders", "trim"),
+    "pattern": ("select id from orders where note like substr(note, 2)", "pattern"),
+    "format": ("select to_char(id, note) from orders", "pattern"),
+    "long-number": (f"with w as (select '1e131000'::numeric + 1 x from orders) select ({'- ' * 400}x, 1) in ({pairs(100)}) from w",
+                    "number"),
+    "long-number-out-of-a-text": ("select substr('ab1e99999f', 3, 7)::numeric from orders", "number"),
+    "long-number-of-the-table": (f"with w as (select many::numeric x from sizes) select ({'- ' * 400}x, 1) in ({pairs(100)}) from w",
+                                 "too_many"),
+    "long-columns": (f"with w as (select many::numeric x from sizes) select {', '.join(['x'] * 1600)} from w", "too_many"),
+    "row-as-a-text": (f"with w as (select many::numeric x from sizes) select ({', '.join(['x'] * 1600)})::text from w", "row"),
+    "sorted-by-a-row": (f"select id from orders order by ({', '.join(['note'] * 1200)})", "row"),
+    "nots": (f"select {'not ' * 900}({'id = 1 or ' * 400}true) from parts", "conditions"),
+    "nots-in-parentheses": (f"select {'not (' * 95}{'id = 1 or ' * 700}true{')' * 95} from parts", "too_many"),
+    "dates": (f"select * from parts{', current_date' * 500}", "too_many"),
+    "joins": ("select 1 from parts" + "".join(f" left join parts p{at} using (id)" for at in range(17)), "joins"),
     "products": (f"select {', '.join(['total * total'] * 200)} from orders", "too_many"),
     "three-exists": (exists_inside(3, "parts"), "nested"),
     "ten-exists": (exists_inside(10, "parts"), "nested"),
     "columns": (doubled(20), "too_many"),
     "full-joins": (f"select {long_sum(900)} from parts" + "".join(
-        f" full join parts p{at} using (id)" for at in range(80)), "too_many"),
+        f" full join parts p{at} using (id)" for at in range(16)), "too_many"),
 }
 
 
@@ -360,25 +381,50 @@ async def test_what_would_build_too_much_never_reaches_the_server(schema, shape)
 
 
 @pytest.mark.parametrize("sql", [
-    f"select ({long_sum(500)}, 1) in ({pairs(85)}) from parts",
+    f"select ({long_sum(100)}, 1) in ({pairs(8)}) from parts",
+    f"select ({', '.join(['id'] * 450)}) in (({', '.join(['1'] * 450)}), ({', '.join(['2'] * 450)})) from parts",
+    f"select {'not (' * 9}{'id = 1 or ' * 700}true{')' * 9} from parts",
+    f"select count(*) from {nested_left(16)}",
     f"select {' and '.join(['exists (select 1 from orders o where exists (select id from parts))'] * 40)} from parts",
-    doubled(7)], ids=["copies", "exists", "columns"])
+    doubled(7)], ids=["copies", "rows", "nots", "joins", "exists", "columns"])
 def test_the_heaviest_that_is_let_through_is_planned_at_once(admin, schema, sql):
     began = time.monotonic()
     explained(admin, schema, sql, "SUMMARY", max_terms=10_000)
     assert time.monotonic() - began < 2
 
 
+def test_the_longest_number_is_as_long_as_the_door_takes_it_to_be(admin):
+    """The bytes the estimate stands on; and that a few characters of a text a table holds do make a long one."""
+    size, digits = admin.execute("SELECT pg_column_size(x), length(x::text) FROM "
+                                 "(SELECT '1e131071'::numeric + '1e-16383'::numeric AS x) longest").fetchone()
+    assert 73_000 < size < 74_000 and digits == 147_456
+    assert admin.execute("SELECT length(substr('ab1e99999f', 3, 7)::numeric::text)").fetchone() == (100_000,)
+
+
+@pytest.mark.parametrize("sql", [
+    f"with w as (select many::numeric x from sizes) select {', '.join(['x'] * 110)} from w",
+    f"with w as (select many::numeric x from sizes) select ({'- ' * 100}x, 1) in ({pairs(9)}) from w",
+    f"with w as (select many::numeric x from sizes) select coalesce({', '.join(f'sum(x order by {at})' for at in range(180))}) "
+    "from w"],
+    ids=["columns", "signs", "sums"])
+async def test_the_most_of_a_long_number_that_is_let_through_is_held(schema, sql):
+    """A hundred megabytes or less, by the estimate; and a row too large for the answer is left out of it."""
+    began = time.monotonic()
+    answer = await ask(schema, sql, bounds=limits(timeout_ms=30_000, max_terms=10_000))
+    assert answer.is_error is False, answer.text
+    assert time.monotonic() - began < 15
+
+
 @pytest.mark.parametrize("work", [
-    "('1e60000'::numeric + id) * ('1e60000'::numeric + id) > 0",
-    "('1e130000'::numeric + id) / ('1e60000'::numeric + id) > 0",
-    "('1e130000'::numeric + id) % ('1e60000'::numeric + id) >= 0",
-    "stddev('1e60000'::numeric + id) > 0", "variance('1e60000'::numeric + id) > 0"],
+    "(few::numeric + id) * (few::numeric + id) > 0",
+    "(many::numeric + id) / (few::numeric + id) > 0",
+    "(many::numeric + id) % (few::numeric + id) >= 0",
+    "stddev(few::numeric + id) > 0", "variance(few::numeric + id) > 0"],
     ids=["product", "quotient", "rest", "stddev", "variance"])
 async def test_one_product_of_two_numbers_of_many_digits_is_short(schema, work):
     """Nothing stops it before it ends. A hundred of these are let through in a statement, and twenty of the last two."""
     began = time.monotonic()
-    said = await rows(schema, f"select {work} from parts where id < 3", bounds=limits(timeout_ms=30_000))
+    said = await rows(schema, f"select {work} from sizes", bounds=limits(timeout_ms=30_000))
     assert said == [[True]] * (1 if work.startswith(("stddev", "variance")) else 2)
     assert time.monotonic() - began < 3
 
@@ -403,7 +449,7 @@ async def test_an_error_does_not_say_the_value_it_met(schema, caplog):
     ("select id from orders o where exists (select 1 from parts p where p.id = o.id) and id = any (select 1)", [[1]]),
     ("select id from orders where placed is not distinct from date '2031-01-02'", [[1]]),
     ("select distinct on (o.id) o.* from orders o order by o.id", [[1, "QUARTZ", "10.50", "2031-01-02"]]),
-    ("select count(o.*), count(distinct (id, note)) from orders o", [[1, 1]]),
+    ("select count(*), count(distinct id) from (select distinct id, note from orders) x", [[1, 1]]),
     ("select case note when 'QUARTZ' then coalesce(null, 'yes') else 'no' end as filter from orders", [["yes"]]),
     ("select id, row_number() over (partition by id order by id), count(*) filter (where id > 0) over () from orders",
      [[1, 1, 1]]),

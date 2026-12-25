@@ -687,7 +687,9 @@ def test_the_condition_of_a_join_is_counted_once_more_for_each_outer_join(sign, 
         on = f"b0.id in ({', '.join(['1'] * 100)})"
         plain, longer = (counted(form(joins, each))[0] for each in (on, on.replace("1)", "1, 77777)")))
         return longer - plain
-    flat = lambda joins, on: "select 1 from orders o" + "".join(f" {sign} buyers b{at} on {on}" for at in range(joins))
+
+    def flat(joins, on):
+        return "select 1 from orders o" + "".join(f" {sign} buyers b{at} on {on}" for at in range(joins))
     one = len(",77777") + len("b0.idin(")                   # one item more: the left side is written once more
     for joins in (1, 4, 16):
         assert long(joins, flat) == one * joins * (1 + times * joins)
