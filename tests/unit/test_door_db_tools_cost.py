@@ -764,6 +764,31 @@ def test_a_list_on_the_left_of_a_list_is_refused():
     assert counted(f"select {inner} from orders")[1] is None, "CONTROL: one list is let through"
 
 
+@pytest.mark.parametrize("word", ["between", "not between"])
+def test_the_left_side_of_a_between_is_counted_twice_and_the_rest_of_it_once(word):
+    """``a BETWEEN b AND c`` is ``a >= b AND a <= c``."""
+    def cost(left, low="1", high="2", after="id"):
+        return counted(f"select id, {left} {word} {low} and {high} and {after} = 1 from orders")[0]
+    short, long = "id", "id" + "x" * 40
+    assert cost(long) - cost(short) == 2 * 40
+    assert cost(f"({long})") - cost(f"({short})") == 2 * 40 and cost(f"o.{long}") - cost(f"o.{short}") == 2 * 40
+    assert cost(short, low=long) - cost(short, low=short) == cost(short, high=long) - cost(short, high=short) == 40
+    assert cost(short, after=long) - cost(short) == 40, "and what comes after is another operand"
+    assert cost(f"({long} between 1 and 2)") - cost(f"({short} between 1 and 2)") == 4 * 40, "one on the left of another"
+    listed = "(true = ({}, 1) in ((1, 1), (2, 2), (3, 3)))"
+    assert cost(listed.format(long)) - cost(listed.format(short)) == 3 * 2 * 40, "or a list"
+
+
+def test_a_long_left_side_of_a_between_is_refused_for_its_two_copies():
+    bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
+    names = f"coalesce({', '.join(['id'] * 7000)})"
+    said = [counted(f"select {names} {rest} from orders", bounds) for rest in ("= 1 and 2 = 2", "between 1 and 2")]
+    assert said[0][1] is None and said[1][0] - said[0][0] >= 7000 * 3
+    longer = f"coalesce({', '.join(['id' + 'x' * 7] * 5500)})"
+    assert counted(f"select {longer} = 1 from orders", bounds)[1] is None
+    assert counted(f"select {longer} between 1 and 2 from orders", bounds)[1] == "too_many"
+
+
 def test_every_value_is_a_term():
     """A number, a text and a word that is a value cost a copy as much as a name does."""
     for each in ("1", "'a'", "null", "true", "false", "current_date", "current_timestamp", "id", "now()",
