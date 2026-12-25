@@ -21,7 +21,8 @@
   functions and types are closed lists. A cast to text is cut to the bytes of the answer, sub-queries are
   fenced and a whole row is no value, so no text, row or plan doubles at each level. What a server copies
   before it looks at a clock (the left side of `IN` and `BETWEEN`, a sub-query) is counted before the
-  statement is sent, and one that would be too long with its copies written out is refused. Nothing that
+  statement is sent, and one that would be too long with its copies written out is refused. `EXISTS` is nested
+  twice at most, because a planner plans each one twice. Nothing that
   goes over one long value for each character of another is let through: `btrim` takes one argument, a
   pattern of `LIKE` is written in quotes, products and deviations are counted. It runs in a
   read-only transaction whose mode, timeout, `search_path` (which must be empty) and login are asked before

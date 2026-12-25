@@ -308,6 +308,9 @@ _A_NAME, _A_VALUE, _A_TYPE = "a name", "a value", "a type"
 #: makes two copies whatever is written in it, so it may stand on one more: ``sum(case when a in (1, 2)
 #: then 1 end) between 1 and 9`` is a plain question.
 _MAX_COPIED = 1
+#: How many EXISTS may be open at once. A planner that cannot turn one into a join plans it in two ways, with
+#: all that is in it: each one inside another doubles the plannings. Two say «who has them all».
+_MAX_EXISTS = 2
 #: How long, in characters, a statement may be once every copy the server makes is written out
 #: (``_Reader.written_out``). A copy costs a server some hundred bytes a character, so this is some ten
 #: megabytes. It is the ceiling of ``max_statement_chars``: a statement that copies nothing always fits.
@@ -366,7 +369,7 @@ class _Reader:
         self.out: "list[str]" = []
         self.tables: "set[str]" = set()         # every name that stood where a table's does
         self._levels = [_Level("statement")]
-        self._open = self._terms = 0
+        self._open = self._terms = self._exists = 0
         self._before = self._before_that = ""
         self._ended = False                     # did a value, or a table, end just before?
         self._type_next = False
@@ -449,6 +452,10 @@ class _Reader:
         if self._open > self._limits.max_nesting:
             raise QueryRefused("nested")
         opener, clause = self._before, ""
+        if opener == "exists":
+            self._exists += 1
+            if self._exists > _MAX_EXISTS:
+                raise QueryRefused("nested")
         if after in ("select", "with"):
             kind = "query"
         elif opener in _LISTS or opener == _A_TYPE:
@@ -470,6 +477,7 @@ class _Reader:
             raise QueryRefused("parentheses")
         self._open -= 1
         level = self._leave()
+        self._exists -= level.opener == "exists"
         parent = self._levels[-1]
         if level.row and not (
                 after in _COMPARES or after in ("in", "not", "::") or level.opener in _COMPARES
@@ -489,7 +497,7 @@ class _Reader:
         parent.deepest = max(parent.deepest, level.deepest)
         if level.kind == "in":
             parent.operand *= level.items
-        parent.operand += level.built + level.operand
+        parent.operand += (level.built + level.operand) * (2 if level.opener == "exists" else 1)
         return level
 
     def _star(self, level: _Level, after: str) -> None:

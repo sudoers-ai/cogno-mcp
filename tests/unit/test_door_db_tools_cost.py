@@ -89,7 +89,7 @@ class Writer:
             return self.atom()
         kinds = [self.infix, self.infix, self.copied, self.copied, self.copied, self.rows, self.between,
                  self.between, self.is_null, self.is_null, self.negated, self.case, self.call, self.cast,
-                 self.sum_of_many, self.query, self.in_query]
+                 self.sum_of_many, self.query, self.in_query, self.exists]
         return self.rng.choice(kinds)(room - 4, levels - 1)
 
     def infix(self, room, levels):
@@ -164,6 +164,10 @@ class Writer:
         text, size, made = self.select(room, levels)
         return Piece(f"({text})", VALUE, VALUE, True, size, made + size)        # it is copied to be planned
 
+    def exists(self, room, levels):
+        text, size, made = self.select(room, levels)
+        return Piece(f"exists ({text})", VALUE, VALUE, True, size, size + 2 * made)     # and planned in two ways
+
     def in_query(self, room, levels):
         left, query = on_the_left(self.expression(room // 2, levels), ADD), self.query(room // 2, levels)
         return inside(f"{left.text} in {query.text}", left, query, binds=IN, left=min(IN, left.left))
@@ -216,9 +220,50 @@ def campaign(seed, how_many):
 def test_what_a_server_builds_is_never_more_than_the_door_counted(monkeypatch):
     """With no bound on how deep the copies are, so that the count alone is what refuses."""
     monkeypatch.setattr(db_tools, "_MAX_COPIED", 1000)
+    monkeypatch.setattr(db_tools, "_MAX_EXISTS", 1000)
     passed, refused, large, closest = campaign(20310102, 1500)
     assert passed > 900 and refused >= large > 20, "both sides of the bound were looked at"
     assert closest < 2, "the count is near what is built and no blind ceiling"
+
+
+# ───────────────────────────── EXISTS, which is planned twice ─────────────────────────────
+
+def nested_exists(levels, inner="true", between="and", word="exists"):
+    for at in range(levels, 0, -1):
+        inner = f"{word} (select 1 from buyers b{at} where b{at}.id = b{at - 1}.id {between} {inner})"
+    return f"select id from orders b0 where {inner}"
+
+
+@pytest.mark.parametrize("word", ["exists", "not exists", "id = 1 or exists"])
+def test_two_exists_are_open_at_once_and_not_three(word):
+    assert asked(nested_exists(1, word=word), **vars(WIDE)) and asked(nested_exists(2, word=word), **vars(WIDE))
+    for levels in (3, 4, 10, 16):
+        assert refusal(nested_exists(levels, word=word), **vars(WIDE)) == "nested", levels
+
+
+@pytest.mark.parametrize("around", [
+    "(select max(id) from buyers where {})", "id in (select id from buyers where {})", "case when {} then true end",
+    "(select count(*) filter (where {}) from buyers) = 1", "id in (select x.id from (select id from buyers where {}) x)",
+    "exists (with x as (select id from buyers where {}) select 1 from x)", "coalesce(not {}, true)"])
+def test_an_exists_is_open_whatever_stands_between_it_and_the_next(around):
+    """Counted where its parenthesis opens and closes, and not by looking for the word."""
+    inner = "exists (select 1 from buyers where {})"
+    two = "select id from orders where " + inner.format(around.format("exists (select 1)" if "with" not in around else "true"))
+    three = "select id from orders where " + inner.format(around.format(inner.format("exists (select 1)")))
+    assert asked(two, **vars(WIDE)) and refusal(three, **vars(WIDE)) == "nested"
+
+
+def test_exists_side_by_side_are_not_nested_and_the_word_alone_is_none():
+    one = "exists (select 1 from buyers b where b.id = o.id and exists (select 1 from buyers))"
+    assert asked("select id from orders o where " + " and ".join([one] * 30), **vars(WIDE))
+    assert asked("select note as exists, 'exists (exists (exists (' from orders where exists (select 'exists (') "
+                 "and exists (select exists (select 1))"), "a name, a text and two that are"
+
+
+def test_what_is_in_an_exists_is_counted_twice():
+    exists, scalar = (counted(f"select {each} (select {long_sum(500)} from orders) from orders")[0]
+                      for each in ("exists", "coalesce"))
+    assert 1.9 < exists / scalar < 2.1
 
 
 # ───────────────────────────── one call the clock cannot stop ─────────────────────────────
