@@ -26,6 +26,8 @@ Outcomes travel as return values / exceptions, not logs, with one exception:
 | `agent_package_failed` | `cogno_mcp.door.packages` | WARNING | `package`, `step`, `error` | a tool package failed to open for one message; the rest of the door is served. `package` is the name the host wired, `error` the exception's TYPE |
 
 Tool arguments, results, and server URLs are **never** logged by cogno-mcp, and
-neither is the message of an exception: it may quote any of them. Token
+neither is the message of an exception: it may quote any of them. What an outside
+agent asked to do (`cogno_mcp.door.requests`) is somebody else's text: that module
+holds no logger, and its records leave the text out of their `repr`. Token
 usage is not applicable here (MCP tools execute on the server; metering is the
 host's via `cogno-meter`).

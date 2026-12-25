@@ -7,6 +7,12 @@
   `OpenPackage`, `DoorCall`, `PackageAnswer` and `open_packages`, the seam by which a set of tools
   enters the door for one message. A package that fails to open is closed alone and logged by name
   and exception type (`agent_package_failed`, the library's first log event).
+- feat(door): `door.requests` — the queue where what an outside agent asked to do waits for the person
+  who let it in. `AgentRequestStore` (the contract), `InMemoryAgentRequestStore`, and the pure rules a
+  database store shares with it. `AgentRequestRules` takes the numbers: how long a request waits, how
+  much a plan holds and what a company may ask for in an hour have no default, and leaving one out is an
+  error at construction. The text cleaner, the host's own item codes and every word a person types or
+  reads are the host's; the module holds no logger.
 
 ## 0.1.3 — 2026-11-11
 
