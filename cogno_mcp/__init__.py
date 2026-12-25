@@ -12,6 +12,9 @@ first about THIS call" — by putting :data:`META_NEEDS_CONFIRMATION` in the ``_
 result (or of one of its content blocks), and may name what it needs back under
 :data:`META_CONFIRM_ARGUMENTS`. See ``cogno_mcp.dispatcher`` for why that field and not
 ``isError`` / ``structuredContent`` / the tool annotations.
+
+The other direction — an outside agent using the tools a host offers — is :mod:`cogno_mcp.door`,
+imported on its own.
 """
 
 from cogno_mcp.dispatcher import (

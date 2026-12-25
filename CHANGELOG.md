@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- feat(door): `cogno_mcp.door` — the library now also owns what stands behind a host's own MCP
+  endpoint, where an outside agent comes in. First piece, `door.packages`: `ToolPackage`,
+  `OpenPackage`, `DoorCall`, `PackageAnswer` and `open_packages`, the seam by which a set of tools
+  enters the door for one message. A package that fails to open is closed alone and logged by name
+  and exception type (`agent_package_failed`, the library's first log event).
+- feat(door): `door.requests` — the queue where what an outside agent asked to do waits for the person
+  who let it in. `AgentRequestStore` (the contract), `InMemoryAgentRequestStore`, and the pure rules a
+  database store shares with it. `AgentRequestRules` takes the numbers: how long a request waits, how
+  much a plan holds, what a company may ask for in an hour and when a silent process counts as dead have
+  no default, and leaving one out is an error at construction. `request_state` asks for that last one
+  too, so what a reader is told and what `begin` does are one rule. The text cleaner, the host's own item
+  codes and every word a person types or reads are the host's; the module holds no logger.
+
 ## 0.1.3 — 2026-11-11
 
 - fix(transports): when the `mcp` SDK is installed but fails to import (e.g. an incompatible
