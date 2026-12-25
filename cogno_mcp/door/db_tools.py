@@ -721,6 +721,8 @@ class _Reader:
         said, ended = word.upper(), word in _VALUES
         if ended:
             self._count()
+            if level.naming:                                # CURRENT_DATE is a table of one column here
+                level.width, level.steps = level.width + 1, level.steps + 1
         if word in ("and", "or", "not"):
             self._conditions += 1
             if self._conditions > _MAX_CONDITIONS or word == self._before == "not":

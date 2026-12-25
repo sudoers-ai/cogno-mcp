@@ -374,6 +374,10 @@ def test_what_a_not_turns_round_is_counted_once_more_for_each():
     ("select {} from (select * from orders) x", 5, 1), ("select {} from (select id, note from orders) x", 2, 1),
     ("select {} from ((select * from buyers) union (select * from orders)) x", 5, 1),
     ("select {} from ((select * from orders)) x", 5, 1), ("select {} from orders, now() n", 6, 2),
+    ("select {} from orders, current_date", 6, 2), ("select {} from orders, current_date a, current_timestamp as b", 7, 3),
+    ("select {} from orders o cross join current_date d", 6, 2), ("select {} from (orders cross join current_date) x", 6, 2),
+    ("select {} from orders join buyers on true", 7, 2), ("select {} from orders where date < current_date", 5, 1),
+    ("select {} from orders, cast(1 as int) n", 6, 2),
     ("with w as (select * from orders, buyers) select {} from w a, w b", 14, 2),
     ("with w as ((select * from orders)) select {} from w", 5, 1),
     ("with w as (select id from orders), orders as (select * from w a, w b) select {} from orders", 5, 1),
@@ -440,6 +444,17 @@ def test_a_wide_query_that_is_read_many_times_is_counted_each_time():
     wide = f"with w as (select {', '.join(['o.*'] * 100)} from orders o) select count(*) from w w0"
     joined = "".join(f", w w{at}" for at in range(1, 30))
     assert counted(wide)[1] is None and counted(wide + joined)[1] == "too_many"
+
+
+@pytest.mark.parametrize("each", ["current_date a", "current_timestamp", "current_date as a", "now() a", "orders a",
+                                  "cast(1 as int) a", "(select 1) a", "(select 1 union select 2) a"])
+def test_whatever_stands_in_a_from_is_a_table_of_it(each):
+    """Under a ``*``, each is a column in all the others: a thousand of them are a million."""
+    def many(times):
+        return counted(f"select * from orders{f', {each}' * times}", QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000}))
+    assert many(20)[1] is None and many(400)[1] == "too_many"
+    (none, _), (one, _), (two, _), (three, _) = (many(times) for times in range(4))
+    assert three - two > two - one > one - none, "each one is carried by those before it"
 
 
 def test_every_window_hands_on_every_column():
