@@ -221,6 +221,51 @@ def test_what_a_server_builds_is_never_more_than_the_door_counted(monkeypatch):
     assert closest < 2, "the count is near what is built and no blind ceiling"
 
 
+# ───────────────────────────── one call the clock cannot stop ─────────────────────────────
+
+@pytest.mark.parametrize("sql", [
+    "select btrim(note, note) from orders", "select btrim(note, 'a') from orders",
+    "select id from orders where lower(btrim(note , comment)) = 'a'", "select btrim(btrim(note), 'a') from orders",
+    "select btrim(coalesce(note, 'a'), 'a') from orders", "select btrim(note, 'a', 'b') from orders"])
+def test_a_text_is_trimmed_of_spaces_and_of_nothing_else(sql):
+    """Of each character of the first text, each one of the second is looked at."""
+    assert refusal(sql) == "function"
+
+
+def test_the_comma_that_is_refused_is_the_trims_own():
+    for sql in ("select btrim(note), substr(note, 1, 3) from orders", "select btrim(coalesce(note, 'a')) from orders",
+                "select btrim(substr(note, 1, 3)), 1 from orders", "select coalesce(btrim(note), 'a') from orders"):
+        assert asked(sql), sql
+
+
+@pytest.mark.parametrize("word", ["like", "ilike", "not like", "not ilike"])
+def test_a_pattern_is_a_text_in_quotes(word):
+    """A pattern that begins with ``%`` is tried at every place of the text: the two lengths multiply."""
+    for pattern in ("note", "o.note", "btrim(note)", "('%a')", "null", "case when true then '%a' end",
+                    "(select note from orders)", "lower(note)", "lower('%a', note)", "coalesce('%a', note)",
+                    "upper(lower('%a'))", "5", "all (select note from orders)", "text '%a'"):
+        assert refusal(f"select id from orders o where note {word} {pattern}") == "types", pattern
+    for pattern in ("'%a%'", "lower('%A%')", "upper('%a')", "'%a'::text"):
+        assert asked(f"select id from orders o where note {word} {pattern} and id = 1"), pattern
+    assert refusal(f"select note {word}") == "types", "with nothing after it"
+
+
+@pytest.mark.parametrize("work, most", [
+    ("id * 2", 97), ("id / 2", 97), ("id % 2", 97), ("total * total", 97), ("stddev(id)", 19), ("variance(id)", 19)])
+def test_the_products_of_a_statement_are_counted(work, most):
+    """Two numbers of many digits: every digit of one by every digit of the other."""
+    def statement(times):
+        return "select " + ", ".join([work] * times) + " from orders"
+    assert asked(statement(most), **vars(WIDE)) and refusal(statement(most + 4), **vars(WIDE)) == "too_many"
+
+
+def test_a_product_is_counted_each_time_it_is_copied_and_a_star_is_no_product():
+    copied = "select id from orders where (total * 2, 1) in ({})"
+    assert asked(copied.format(pairs(80)), **vars(WIDE)) and refusal(copied.format(pairs(110)), **vars(WIDE)) == "too_many"
+    stars = ", ".join(["o.*", "count(*)", "count(o.*)"] * 100)
+    assert asked(f"select distinct on (id) *, {stars}, * from orders o", **vars(WIDE))
+
+
 # ───────────────────────────── the shapes that build most ─────────────────────────────
 
 def long_sum(values, first="id"):

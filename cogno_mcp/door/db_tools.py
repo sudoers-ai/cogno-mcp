@@ -121,7 +121,8 @@ _NOT_RESERVED = frozenset("""
     by over partition filter between exists coalesce nullif greatest least
     join inner left right full outer cross is like ilike""".split())
 #: The functions, all of the database's own catalog. None writes, waits, multiplies a text, or reads a
-#: file or a setting.
+#: file or a setting, and none goes over one of its values once for each character of another: that is
+#: why BTRIM is called with the text alone.
 FUNCTIONS = frozenset("""
     count sum avg min max stddev variance bool_and bool_or abs round ceil floor trunc lower upper
     length btrim substr date_trunc date_part to_char now row_number rank dense_rank lag lead
@@ -311,6 +312,17 @@ _MAX_COPIED = 1
 #: (``_Reader.written_out``). A copy costs a server some hundred bytes a character, so this is some ten
 #: megabytes. It is the ceiling of ``max_statement_chars``: a statement that copies nothing always fits.
 _MAX_WRITTEN_OUT = _CEILINGS["max_statement_chars"]
+#: What each of these adds to that length. A server multiplies and divides every digit of a number by every
+#: digit of the other, a deviation squares each number and takes a root, and a clock is looked at only
+#: between two of them; ``'1e60000'::numeric + 1`` has sixty thousand digits. So: a hundred in a statement.
+_DIGIT_BY_DIGIT: "Mapping[str, int]" = MappingProxyType({
+    "*": 1_000, "/": 1_000, "%": 1_000, "stddev": 5_000, "variance": 5_000})
+
+
+def _in_quotes(tokens: "list[tuple[str, str]]") -> bool:
+    """Do ``tokens`` begin with a text the agent wrote, alone or as all that LOWER or UPPER is given?"""
+    (kind, text), (_, opening), (given, _), (_, closing) = (tokens + [("", "")] * 4)[:4]
+    return kind == "string" or (text in ("lower", "upper") and (opening, given, closing) == ("(", "string", ")"))
 
 
 @dataclass
@@ -382,6 +394,8 @@ class _Reader:
                 self._sign(text, after)
             else:
                 self._word(text, after_kind, after)
+                if self._before in ("like", "ilike") and not _in_quotes(tokens[at + 1:at + 5]):
+                    raise QueryRefused("types")             # a pattern is tried at every place of the text
         if self._type_next:
             raise QueryRefused("type")
         if self._open:
@@ -414,6 +428,8 @@ class _Reader:
             self._closing(after)
             return
         elif text == ",":
+            if level.opener == "btrim":
+                raise QueryRefused("function")
             self._new_operand(level)
             level.condition = False
             level.items += 1
@@ -423,6 +439,8 @@ class _Reader:
             self._item = ""
         elif text == "*":
             self._star(level, after)
+        if text in _DIGIT_BY_DIGIT and self._ended and after not in (",", "from", ")"):     # …or it is a star
+            level.operand += _DIGIT_BY_DIGIT[text]
         self._write("%%" if text == "%" else text, text)
         self._type_next = text == "::"
 
@@ -501,6 +519,7 @@ class _Reader:
             if text not in FUNCTIONS or not plain:
                 raise QueryRefused("word" if text in _REFUSED_WORDS else "function")
             self._count()
+            level.operand += _DIGIT_BY_DIGIT.get(text, 0)
             self._write(f"pg_catalog.{text}", text)
         elif (text in _REFUSED_WORDS and text not in self._listed) or len(text) > _MAX_WORD:
             raise QueryRefused("word" if text in _REFUSED_WORDS else "characters")
