@@ -9,8 +9,10 @@ long as one can be. The count of the door is never below either.
 
 from __future__ import annotations
 
+import itertools
 import math
 import random
+import re
 from typing import NamedTuple
 
 import pytest
@@ -810,11 +812,48 @@ def test_no_long_number_is_made_out_of_a_text(made):
     assert asked(f"select {made} from orders", **vars(WIDE)), "CONTROL: a text alone is as long as it is written"
 
 
+#: What each piece of a format may write of a number: a digit that is not there, a comma before any digit and a sign
+#: that is not due write nothing, and what is in quotes is written as it is.
+WRITES = {"9": ("7", ""), "0": ("7",), ",": (",", ""), "G": (",", ""), ".": (".", ""), "D": (".", ""), "S": ("-", "+", ""),
+          "MI": ("-", ""), "FM": ("",), "TH": ("TH", ""), "e": ("e",), "E": ("E",), '"e"': ("e",), '"E"': ("E",),
+          '"1"': ("1",), '"1300"': ("1300",), '"13,00"': ("13,00",), '"x"': ("x",), " ": (" ",), "-": ("-",), "+": ("+",),
+          ":": (":",), "/": ("/",), "(": ("(",), ";": (";",)}
+#: What SUBSTR may take out of it, and is a number.
+A_LONG_ONE = re.compile(r"[0-9]\.?e[-+]?[0-9]{2}", re.I)
+
+
+def test_no_format_writes_a_number_with_an_exponent():
+    """All that a format may write, for each of thousands: where one of its texts is a number with an exponent, the
+    format is not let through beside a cast to a number."""
+    rng, seen = random.Random(13), {True: 0, False: 0}
+    some_of = sorted(WRITES) + ["0", "9", ",", "FM", "+", '"1"', '"1300"'] * 5      # what a number is made of, more often
+    for _ in range(6000):
+        before, after = (rng.choices(some_of, k=rng.randint(1, 3)) for _ in range(2))
+        pieces = [*before, rng.choice(("e", "E", '"e"', '"E"')), *after]
+        long = any(A_LONG_ONE.search("".join(each)) for each in itertools.product(*(WRITES[piece] for piece in pieces)))
+        sql = f"select to_char(id, '{''.join(pieces)}')::numeric from orders"
+        seen[long] += 1
+        if long:
+            assert counted(sql)[1] == "number", sql
+        if not db_tools._NUMBER.fullmatch("".join(pieces)):         # …which is refused wherever it stands
+            assert counted(sql.replace("::numeric", ""))[1] is None, "CONTROL: a text alone"
+    assert min(seen.values()) > 300
+
+
+@pytest.mark.parametrize("form", ['FM"1",e"13000"9', '"1",e"13000"', '"1"e,"13000"', '"1",,"E","1300"', '9,"e"99999',
+                                  'FM"1"G"e"G"13000"', '"1",e+"1300"', "FM,9,e,999"])
+def test_a_comma_that_a_format_does_not_write_hides_no_exponent(form):
+    for sql in ("select to_char(0, '{}')::numeric from orders", "select cast(to_char(id, '{}') as numeric) from orders",
+                "with w as (select to_char(id, '{}') t from orders) select substr(t, 2)::numeric from w"):
+        assert refusal(sql.format(form), **vars(WIDE)) == "number"
+
+
 def test_a_format_is_a_text_in_quotes_and_its_words_are_words():
     for given in ("note", "lower('9')", "'9'::text", "('9')", "coalesce(note, '9')", "(select '9')", "null", "'9', 1"):
         assert refusal(f"select to_char(id, {given}) from orders") == "pattern", given
     for given in ("YYYY-MM-DD", "DD \"de\" TMMonth \"de\" YYYY", "DD de Month de YYYY", "FM999G990D00", "9.99EEEE",
-                  "\"Semana\" IW", "\"e\"", "HH24:MI", "\"week \"IW"):
+                  "\"Semana\" IW", "\"e\"", "HH24:MI", "\"week \"IW", "999,999.99", "FM999,999,990.00", "L9G999D99",
+                  "Day, DD \"de\" TMMonth", "Dy, DD Mon YYYY", "\"day\" DD, \"month\" MM", "FM9,999.99\"e\""):
         assert asked(f"select to_char(coalesce(date, date), '{given}'), total::numeric from orders"), given
 
 

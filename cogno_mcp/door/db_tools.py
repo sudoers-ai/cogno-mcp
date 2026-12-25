@@ -339,8 +339,9 @@ _MAX_TEXT = 2_000
 #: What a database reads as a number when a text is given where one is due, with a cast or without.
 _NUMBER = re.compile(r"[-+]?(?P<digits>0[xob][0-9a-f_]+|[0-9_]*(?:\.[0-9_]*)?)(?:e[-+]?(?P<power>[0-9_]+))?", re.I)
 #: A format of TO_CHAR that may write a digit, an E and a digit, as ``9"e"99999`` does: something that is no
-#: space, no sign of punctuation and no letter in quotes (``~``, see ``_Reader._format``) on both sides of it.
-_WRITES_EXPONENT = re.compile(r"[^~\s,;:/()e]e[-+]?[^~\s,;:/()e]", re.I)
+#: space, no sign that is always written and no letter in quotes (``~``, see ``_Reader._format``) on both sides of it.
+#: A comma is none of those: before the first digit it writes nothing, and ``"1",e"13000"`` is ``1e13000``.
+_WRITES_EXPONENT = re.compile(r"[^~\s;:/()e]e[-+]?[^~\s;:/()e]", re.I)
 #: What the reader remembers of a token that is not a word or a sign of the statement.
 _A_NAME, _A_VALUE, _A_TYPE = "a name", "a value", "a type"
 #: How many BETWEEN and IN may stand one on the left side of another (see ``_Level.copies``). A BETWEEN
