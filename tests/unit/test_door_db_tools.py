@@ -26,6 +26,7 @@ from cogno_mcp.door import (DatabaseTools, DoorCall, OpenPackage, QueryLimits, Q
 from cogno_mcp.door import db_tools
 from cogno_mcp.door.db_tools import (ANSWERS, DB_QUERY, DB_SCHEMA, FUNCTIONS, OpenDatabaseTools,
                                      render_rows, scoped_query)
+from tests.unit.door_statements import STATEMENTS
 
 ORDERS = ReadableTable("orders", {"id": "integer", "total": "numeric, in cents", "note": "text",
                                   "comment": "text", "date": "date"},
@@ -225,6 +226,7 @@ async def ask(db, sql="select id from orders", **kw):
 # ───────────────────────────── the statement: what it can name ─────────────────────────────
 
 OURS = re.compile(r"""\s*(?: "agent_(?:table_)?_[a-z0-9_]+" | varchar\ \(\ 900\ \) | '(?:[^'\\]|'')*'
+                       | "door_query_[0-9]+" | NULLS\ (?:FIRST|LAST) | AT\ TIME\ ZONE(?=\ ')
                        | [0-9]+(?:\.[0-9]+)?
                        | pg_catalog\.(?P<function>[a-z_]+)(?=\s\() | (?P<word>[A-Za-z_]+)
                        | :: | <= | >= | <> | != | %% | [(),.*+\-/=<>] )(?=\s|$)""", re.X)
@@ -377,7 +379,8 @@ def reads_as_a_name(text):
                            or before == "NOT" and word in ("BETWEEN", "LIKE", "ILIKE")):
             return word
         infix = {"OVER", "FILTER", "JOIN", "IS", "LIKE", "ILIKE", "BETWEEN", "BY"}  # it follows a value here
-        if after == "(" and word not in VALUE_CALLS | infix and (before, word) != ("AS", "MATERIALIZED"):
+        phrase = (before, word) in (("AS", "MATERIALIZED"), ("NULLS", "FIRST"), ("NULLS", "LAST"))
+        if after == "(" and word not in VALUE_CALLS | infix and not phrase:
             return word
     return None
 
@@ -402,6 +405,73 @@ def test_a_word_out_of_its_place_is_a_name(sql, sent):
 
 def test_the_words_that_could_be_names_are_the_ones_the_reader_gives_a_place():
     assert db_tools._NOT_RESERVED == db_tools._KEYWORDS & (NAMES_OF_TABLES | NAMES_OF_CALLS)
+
+
+@pytest.mark.parametrize("sql, sent", [
+    ("select id from orders order by total nulls last", "SELECT c:id FROM t:orders ORDER BY c:total NULLS LAST"),
+    ("select id from orders order by total desc nulls first, id asc nulls last limit 3",
+     "SELECT c:id FROM t:orders ORDER BY c:total DESC NULLS FIRST , c:id ASC NULLS LAST LIMIT 3"),
+    ("select sum(total order by date nulls first), rank() over (partition by id order by total nulls last) from orders",
+     "SELECT pg_catalog.sum ( c:total ORDER BY c:date NULLS FIRST ) , pg_catalog.rank ( ) OVER ( PARTITION BY c:id "
+     "ORDER BY c:total NULLS LAST ) FROM t:orders"),
+    ("select id from orders order by case when id = 1 then 2 end nulls last",
+     "SELECT c:id FROM t:orders ORDER BY CASE WHEN c:id = 1 THEN 2 END NULLS LAST"),
+    ("select total * .5, -.25 from orders where total in (.5, 1.5)",
+     "SELECT c:total * 0.5 , - 0.25 FROM t:orders WHERE c:total IN ( 0.5 , 1.5 )"),
+    ("select now() at time zone 'UTC', (o.date::timestamp at time zone 'America/Lima')::date from orders o",
+     "SELECT pg_catalog.now ( ) AT TIME ZONE 'UTC' , ( t:o . c:date :: timestamp AT TIME ZONE 'America/Lima' ) :: date "
+     "FROM t:orders t:o"),
+    ("select count(*) from (select id from orders)",
+     'SELECT pg_catalog.count ( * ) FROM ( SELECT c:id FROM t:orders OFFSET 0 ) AS "door_query_1"'),
+    ("select 1 from (select id from orders) limit 1",
+     'SELECT 1 FROM ( SELECT c:id FROM t:orders OFFSET 0 ) AS "door_query_1" LIMIT 1'),
+    ("select 1 from (select id from orders), (select 1) x, (select 2) as y left join (select 3) on true",
+     'SELECT 1 FROM ( SELECT c:id FROM t:orders OFFSET 0 ) AS "door_query_1" , ( SELECT 1 OFFSET 0 ) t:x , '
+     '( SELECT 2 OFFSET 0 ) AS t:y LEFT JOIN ( SELECT 3 OFFSET 0 ) AS "door_query_2" ON TRUE'),
+    ("select 1 from ((select 1) union (select 2)) cross join orders",
+     'SELECT 1 FROM ( ( SELECT 1 OFFSET 0 ) UNION ( SELECT 2 OFFSET 0 ) OFFSET 0 ) AS "door_query_1" CROSS JOIN t:orders'),
+    ("select 1 from (((select 1 from orders)))",
+     'SELECT 1 FROM ( ( ( SELECT 1 FROM t:orders OFFSET 0 ) ) ) AS "door_query_1"'),
+    ("select 1 from ((select 1) cross join orders) union (select 2 from orders)",
+     'SELECT 1 FROM ( ( SELECT 1 OFFSET 0 ) AS "door_query_1" CROSS JOIN t:orders ) UNION ( SELECT 2 FROM t:orders OFFSET 0 )'),
+], ids=["nulls", "nulls-of-two", "nulls-in-calls", "nulls-after-case", "point", "zone", "unnamed", "unnamed-limit", "unnamed-two",
+        "unnamed-union", "unnamed-in-parentheses", "unnamed-in-a-join"])
+def test_what_postgresql_reads_and_a_person_writes_is_written_as_it_is_read(sql, sent):
+    assert short(asked(sql)) == sent
+
+
+@pytest.mark.parametrize("sql, sent", [
+    ("select nulls, first, last, at, time, zone, rows, day from orders",
+     "SELECT c:nulls , c:first , c:last , c:at , c:time , c:zone , c:rows , c:day FROM t:orders"),
+    ("select id nulls from orders order by nulls, first", "SELECT c:id c:nulls FROM t:orders ORDER BY c:nulls , c:first"),
+    ("select o.time at time zone 'UTC' at from orders o",
+     "SELECT t:o . c:time AT TIME ZONE 'UTC' c:at FROM t:orders t:o"),
+    ("select time '10:00', time from orders at", "SELECT time '10:00' , c:time FROM t:orders t:at"),
+    ("select id from orders natural", "SELECT c:id FROM t:orders t:natural"),
+    ("select 1 from orders as natural join buyers on true", "SELECT 1 FROM t:orders AS t:natural JOIN t:buyers ON TRUE"),
+    ("select count(*) over (partition by rows order by range, id) from orders",
+     "SELECT pg_catalog.count ( * ) OVER ( PARTITION BY c:rows ORDER BY c:range , c:id ) FROM t:orders"),
+    ("select interval '1 day' as day, interval '2 days' d, interval from orders",
+     "SELECT interval '1 day' AS c:day , interval '2 days' c:d , c:interval FROM t:orders"),
+], ids=["alone", "nulls", "at", "time", "natural", "as-natural", "rows", "interval"])
+def test_a_word_of_a_phrase_is_a_name_anywhere_else(sql, sent):
+    assert short(asked(sql)) == sent
+
+
+@pytest.mark.parametrize("name", "nulls first last at time zone rows range natural day".split())
+def test_a_column_may_have_the_name_of_a_word_of_a_phrase(name):
+    table = ReadableTable("orders", {name: "text"}, scope_column="company")
+    for sql in ("select {} from orders where {} is not null", "select o.{} as {} from orders o group by {} order by {} desc"):
+        text = scoped_query(sql.replace("{}", name), scope="acme", tables=[table], limits=limits()).sql
+        assert text.count(f'"agent__{name}"') == sql.count("{}") + 1
+
+
+def test_what_a_person_asks_of_the_tables_is_let_through():
+    tables = (ReadableTable("orders", {"id": "integer"}, "company"), ReadableTable("parts", {"id": "integer"}, "company"))
+    assert len(set(STATEMENTS)) == len(STATEMENTS) > 88
+    for sql in STATEMENTS:
+        query = scoped_query(sql, scope="acme", tables=tables, limits=limits(max_statement_chars=8000, max_nesting=40))
+        assert only_our_alphabet(re.search(r"SELECT \* FROM \((.*)\) AS door_asked LIMIT", query.sql).group(1)), sql
 
 
 @pytest.mark.parametrize("place", [
@@ -443,13 +513,16 @@ HOSTILE = ["select", "from", "orders", "id", "with", "x", "as", "(", ")", ",", "
            "''", "--", "/*", "*/", ";", "\"", "\\", "$$", "$1", "%s", "%", "::", "cast", "text",
            "regclass", "set_config", "pg_sleep", "count", "pg_catalog", "delete", "into", "E'x'",
            "U&'x'", "\n", "\x00", "é", "1", "1e9", "||", "~", ":", "[", "union", "where", "=", "date"]
+PHRASES = ["nulls", "last", "first", "at", "time", "zone", "at time zone 'a'", "nulls last", "natural", "rows", ".5",
+           "interval", "day", "order by", "over (order by", "(select id from orders)", "(select 1)"]
 WORDS = ["(", ")", "(", ")", ",", "from", "join", "cross", "left", "outer", "full", "on", "using", "in", "between",
          "and", "not", "like", "is", "null", "over", "filter", "partition", "by", "order", "exists", "coalesce",
          "least", "case", "when", "then", "end", "distinct", "select", "with", "as", "x", "orders", "id", "1",
          "'a'", "::", "text", "*", ".", "offset", "limit", "union", "count", "cast", "=", "+"]
 
 
-@pytest.mark.parametrize("pieces, longest", [(HOSTILE, 7), (WORDS, 14)], ids=["pieces", "words"])
+@pytest.mark.parametrize("pieces, longest", [(HOSTILE, 7), (WORDS, 14), (PHRASES + WORDS, 9), (PHRASES + ["id", ",", "desc"], 6)],
+                         ids=["pieces", "words", "phrases", "phrases-alone"])
 def test_whatever_is_let_through_is_made_of_our_alphabet_only(pieces, longest):
     """Random statements out of hostile pieces: each is refused, or is sent in prefixed names,
     literals, listed functions, and keywords and types where they can be nothing else."""
@@ -691,11 +764,16 @@ SAID = frozenset("SELECT FROM JOIN LEFT INNER CROSS ON AS UNION ALL OFFSET WHERE
 ENDS = frozenset(("", ")", ",", "JOIN", "LEFT", "INNER", "CROSS", "WHERE", "UNION", "OFFSET"))
 
 
+class Tokens(list):
+    #: A PostgreSQL before 16, which reads no query in a FROM without a name after it.
+    before_16 = False
+
+
 def tokens_of(text):
     """Of a statement, or of what is sent for it: the words of ``SAID``, the signs, and ``x`` for the rest."""
     found = re.findall(r'"[^"]*"|\w+|[^\s\w]', text)
-    return [each.upper() if each.upper() in SAID or not (each[0] in '"_' or each[0].isalnum()) else "x"
-            for each in found if each.lower() != "outer"] + [""]
+    return Tokens([each.upper() if each.upper() in SAID or not (each[0] in '"_' or each[0].isalnum()) else "x"
+                   for each in found if each.lower() != "outer"] + [""])
 
 
 def expect(right):
@@ -745,6 +823,7 @@ def a_table(t, at):
     at += 1
     expect(t[at] != "AS" or t[at + 1] == "x")
     alias = t[at] == "AS" or t[at] == "x"
+    expect(alias or joined or t[at - 1] != ")" or not t.before_16)
     return at + (t[at] == "AS") + alias, joined and not alias
 
 
@@ -760,9 +839,10 @@ def a_from(t, at, commas=False):
     return at, joined
 
 
-def fits(text):
+def fits(text, before_16=False):
     """Would PostgreSQL read it? The names and the values are not looked at."""
     t = tokens_of(text)
+    t.before_16 = before_16
     try:
         return t[a_query(t, 0)] == ""
     except ValueError:
@@ -799,17 +879,20 @@ LONE = re.compile(r"\( t:\w+( AS)?( t:\w+)? \)")
 def test_what_is_in_parentheses_in_a_from_is_a_join_or_a_query():
     """Against a reader of PostgreSQL's rule: what it reads is let through, and still reads when written again;
     what it does not is refused here, and not by the database."""
-    rng, seen = random.Random(16), {True: set(), False: set()}
+    rng, seen, unnamed = random.Random(16), {True: set(), False: set()}, {True: 0, False: 0}
     for at in range(3200):
         joins = at % 16 + 1
         sql = "select count(*) from " + a_join(rng, joins, wrong=rng.choice((0, 0, .1)))
         if fits(sql):
             text = asked(sql, **ROOM)
-            assert fits(text) and not LONE.search(short(text)), sql
+            assert fits(text, before_16=True) and not LONE.search(short(text)), sql
+            named = fits(sql, before_16=True)
+            unnamed[named] += 1
+            assert named is ("door_query_" not in text), "one of ours where the agent gave none, and nowhere else"
         else:
             assert refusal(sql, **ROOM) == "parentheses", sql
         seen[fits(sql)].add(joins)
-    assert seen[True] == seen[False] == set(range(1, 17))
+    assert seen[True] == seen[False] == set(range(1, 17)) and min(unnamed.values()) > 300
 
 
 def test_no_heap_of_words_leaves_one_table_in_parentheses():
@@ -848,7 +931,7 @@ FORMS = {
                                    "select 1 from {} left join buyers b9 on true"])
 def test_the_forms_a_parenthesis_takes_where_a_table_stands(form, place):
     sql = place.format(FORMS[form])
-    assert fits(sql) and fits(asked(sql, **ROOM))
+    assert fits(sql) and fits(asked(sql, **ROOM), before_16=True)
 
 
 def test_a_query_in_parentheses_keeps_its_own_order_and_limit():
@@ -905,7 +988,8 @@ REFUSED = {
                    "select 1e9 from orders", "select 1x from orders", "select id\x00 from orders",
                    "select '\x00' from orders", "select '\ud800' from orders", "select é from orders",
                    "select ٣ from orders", "select id[1] from orders", "select id from orders where id = :x",
-                   "select " + "a" * 49 + " from orders"],
+                   "select " + "a" * 49 + " from orders", "select o.5 from orders o", "select 1 .5 from orders", "select 5. from orders",
+                   "select ..5 from orders"],
     "type": ["select 'orders'::regclass from orders", "select cast(id as regproc) from orders",
              "select cast(id as 'text') from orders", "select id from orders where id = 1::",
              "select id::pg_catalog.text from orders"],
@@ -941,6 +1025,27 @@ REFUSED = {
     "pattern": ["select to_char(id, note) from orders", "select id from orders where note like note"],
     "trim": ["select btrim(note, 'a') from orders"],
     "joins": ["select 1 from orders" + " cross join buyers" * 17],
+    "join": ["select 1 from orders natural join buyers", "select 1 from orders o natural left join buyers b",
+             "select 1 from orders o join buyers b on true natural join buyers c", "select 1 from (select 1 from orders) natural join buyers",
+             "select 1 from (orders o join buyers b)", "select 1 from (orders o join buyers b) x", "select 1 from orders join buyers",
+             "select 1 from orders o left join buyers b where o.id = b.id", "select 1 from orders o join buyers b, buyers c",
+             "select 1 from orders o join buyers b, buyers c on true", "select 1 from orders o join (buyers b join buyers c) on true",
+             "select 1 from orders o join buyers b join buyers c on true", "select 1 from orders o full join buyers b order by 1",
+             "select 1 from (select 1 from orders o join buyers b) x", "select id from orders join buyers union select 1 from orders",
+             "select 1 from orders cross join buyers on true", "select 1 from orders o join buyers b on true on true",
+             "select 1 from orders cross join buyers using (id)", "with x as (select 1 from orders join buyers) select 1 from x"],
+    "frame": ["select sum(id) over (order by id rows between unbounded preceding and current row) from orders",
+              "select sum(id) over (order by id rows between 1 preceding and 1 following) from orders",
+              "select sum(id) over (partition by id range unbounded preceding) from orders",
+              "select sum(id) over (order by id desc groups current row) from orders", "select sum(id) over (rows unbounded preceding) from orders",
+              "select sum(id) over (order by id nulls last rows 1 preceding) from orders"],
+    "interval": ["select interval '1' day from orders", "select id from orders where date > now() - interval '7' day",
+                 "select id from orders where date > now() - interval '7' days", "select date + interval 1 month from orders",
+                 "select interval '1' year to month from orders", "select cast('1' as interval hour) from orders",
+                 "select '1'::interval minute from orders", "select interval '1 day' day from orders"],
+    "zone": ["select now() at time zone note from orders", "select now() at time zone lower('utc') from orders",
+             "select date at time zone interval '3 hours' from orders", "select now() at time zone from orders",
+             "select now() at time zone ('utc') from orders", "select now() at time zone"],
     "conditions": ["select not not true from orders", "select id from orders where not not not (id = 1)"],
 }
 

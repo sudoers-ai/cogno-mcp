@@ -83,6 +83,10 @@ ANSWERS: "Mapping[str, str]" = MappingProxyType({
     "pattern": "the pattern of LIKE and the format of to_char are a text in quotes, written right there",
     "joins": "a statement has at most 16 joins, those of its sub-queries included",
     "conditions": "one NOT does not follow another, and a statement has at most 1000 of AND, OR and NOT",
+    "join": "a JOIN takes an ON or a USING of its own, a CROSS JOIN takes none, and NATURAL JOIN is not read",
+    "frame": "a window takes PARTITION BY and ORDER BY and no frame: ROWS, RANGE and GROUPS are not read",
+    "interval": "the unit of an interval goes inside the quotes: interval '1 day'",
+    "zone": "AT TIME ZONE takes the name of a zone in quotes, written right there: at time zone 'UTC'",
     "trim": "btrim takes one argument: the text whose spaces it removes",
     "no_table": "the statement reads none of the tables db_schema lists",
     "unknown_table": "unknown table; call db_schema without `table`",
@@ -161,6 +165,10 @@ _REFUSED_WORDS = frozenset("""
     listen unlisten notify begin start commit rollback abort savepoint release
     prepare execute deallocate declare fetch move close discard checkpoint call do for share nowait
     table values recursive lateral tablesample operator collate""".split())
+
+#: What PostgreSQL reads after ``interval '1'`` as its unit, and what else is written there for one.
+_UNITS = frozenset("""
+    year month day hour minute second years months days hours minutes seconds""".split())
 
 _NAME = re.compile(r"[a-z_][a-z0-9_]{0,47}")
 _MAX_WORD = 48
@@ -280,7 +288,7 @@ _PREFIX = "agent__"
 _TOKEN = re.compile(r"""
     (?P<space>[ \t\r\n]+)
   | (?P<word>[A-Za-z_][A-Za-z0-9_]*)
-  | (?P<number>[0-9]+(?:\.[0-9]+)?(?![A-Za-z0-9_.]))
+  | (?P<number>(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?![A-Za-z0-9_.]))
   | (?P<string>'(?:[^'\\\x00]|'')*')
   | (?P<sign>::|<=|>=|<>|!=|-(?!-)|/(?!\*)|[(),.*+%=<>])""", re.X)
 
@@ -376,7 +384,7 @@ _MOST_COLUMNS = 1_664
 _COSTS: "Mapping[str, int]" = MappingProxyType({
     "*": 1_000, "/": 1_000, "%": 1_000, "stddev": 5_000, "variance": 5_000,
     "+": 100, "-": 100, "::": 100, "cast": 100, "coalesce": 100, "nullif": 100, "greatest": 100, "least": 100,
-    "ilike": 300, **{name: 300 for name in FUNCTIONS - {"stddev", "variance"}}})
+    "ilike": 300, "zone": 300, **{name: 300 for name in FUNCTIONS - {"stddev", "variance"}}})
 _CAST_COSTS: "Mapping[str, int]" = MappingProxyType({"text": 300, "numeric": 200})
 #: From how many products on a number may be long: each one of another doubles the digits, and three make some
 #: six hundred out of the eighty that a number with an exponent stands for.
@@ -444,6 +452,8 @@ class _Level:
     names: "set[str]" = field(default_factory=set)
     width: int = 0
     given: int = 0              #: …and those of them that a query of the agent's gives, and no table
+    waiting: int = 0            #: its JOINs that have not had their ON or their USING yet
+    ordering: bool = False      #: the keys being read are those of an ORDER BY
     keys: int = 0               #: what an ORDER BY, a GROUP BY and the like sort by: a column more, each
     sorting: bool = False       #: …and the commas here separate such
     on: int = 0                 #: the length of what follows its ONs…
@@ -476,6 +486,8 @@ class _Reader:
         self._levels = [_Level("statement")]
         self._open = self._terms = self._exists = self._full = self._joins = self._conditions = 0
         self._before = self._before_that = ""
+        self._then = ""                         # the token after the next
+        self._unnamed = 0                       # the queries in a FROM that were given no name
         self._ended = False                     # did a value, or a table, end just before?
         self._type_next = False
         self._item = self._named = ""           # what stood before the last name, and the name
@@ -486,6 +498,7 @@ class _Reader:
     def read(self, tokens: "list[tuple[str, str]]") -> str:
         for at, (kind, text) in enumerate(tokens):
             (after_kind, after), (_, then) = (tokens[at + 1:at + 3] + [("", "")] * 2)[:2]
+            self._then = then
             self._levels[-1].said += 1
             self._add(self._levels[-1], len(text) * self._levels[-1].depth)
             if self._type_next and text not in _TYPES:
@@ -504,7 +517,9 @@ class _Reader:
                 self._count()
                 if len(text) - ("." in text) > _MAX_DIGITS:
                     raise QueryRefused("number")
-                self._write(text, _A_VALUE, ended=True)
+                if text[0] == "." and (self._ended or self._before == "."):     # ``o.5``: after a value it is no number
+                    raise QueryRefused("characters")
+                self._write("0" * (text[0] == ".") + text, _A_VALUE, ended=True)
             elif kind == "sign":
                 if text == "," and self._levels[-1].opener == "to_char":
                     if (after_kind, then) != ("string", ")"):
@@ -521,6 +536,7 @@ class _Reader:
             raise QueryRefused("type")
         if self._open:
             raise QueryRefused("parentheses")
+        self._joined(self._levels[0])
         if self._exponent and self._to_numeric:             # SUBSTR may take the number out of the text
             raise QueryRefused("number")
         self._selected(whole := self._levels[0])            # what is in a CASE nobody ended is no statement
@@ -554,6 +570,12 @@ class _Reader:
         level.built += level.operand
         level.kept += level.cells
         level.copies = level.operand = level.cells = 0
+
+    @staticmethod
+    def _joined(level: _Level) -> None:
+        """A FROM, or one of the tables between its commas, ends here: has each of its JOINs had what joins it?"""
+        if level.waiting:
+            raise QueryRefused("join")
 
     def _selected(self, level: _Level) -> None:
         """A SELECT ends here, and its FROM is known: what its stars stand for and its steps carry. A star
@@ -603,6 +625,7 @@ class _Reader:
                 raise QueryRefused("trim")
             if level.must and not level.query:
                 raise QueryRefused("parentheses")           # ``from (a, b)``: neither a join nor a query
+            self._joined(level)
             self._new_operand(level)
             level.condition = False
             level.items += level.kind == "in" or level.clause == "select"
@@ -667,6 +690,7 @@ class _Reader:
         holds = "query" if level.query else "join" if level.joined else level.held if level.said == 2 else ""
         if level.must and holds not in level.must:
             raise QueryRefused("parentheses")
+        self._joined(level)
         self._leave()
         self._levels[-1].held = holds
         self._exists -= level.opener == "exists"
@@ -682,6 +706,17 @@ class _Reader:
             # AS is already MATERIALIZED.
             self.out.append("OFFSET 0")
         self._write(")", ")", ended=True)
+        if holds == "query" and parent.clause == "from" and parent.naming and not (
+                # with two words, the parentheses around are all there is, or hold what is made of this one
+                parent.kind == "tables" and parent.said == 1 and (after == ")" or after in _AFTER_A_QUERY)
+                or self._names_it(parent, after)):
+            self._unnamed += 1                              # PostgreSQL reads none without a name before its 16
+            self.out.append(f'AS "door_query_{self._unnamed}"')
+
+    def _names_it(self, level: _Level, after: str) -> bool:
+        """Is ``after`` the name of the query that ended, or the AS before it?"""
+        return after == "as" or _NAME.fullmatch(after) is not None and not (
+            after in _KEYWORDS and self._in_its_place(level, after, self._then))
 
     def _leave(self) -> _Level:
         level = self._levels.pop()
@@ -724,6 +759,9 @@ class _Reader:
     def _word(self, text: str, after_kind: str, after: str) -> None:
         level = self._levels[-1]
         plain = self._before not in (".", "as")             # after either, any word is a name
+        if text == "interval" and self._before != "." and (
+                (after_kind in ("string", "number") and self._then in _UNITS) or self._type_next and after in _UNITS):
+            raise QueryRefused("interval")
         if self._type_next:
             self._type_next = False
             level.operand += _CAST_COSTS.get(text, 0)
@@ -735,6 +773,9 @@ class _Reader:
             self._write(text, _A_TYPE)
         elif plain and text in _KEYWORDS and self._in_its_place(level, text, after):
             self._keyword(level, text, after)
+        elif plain and self._in_a_phrase(level, text, after_kind, after):
+            level.operand += _COSTS.get(text, 0)
+            self._write(text.upper(), text)
         elif after == "(":
             if text not in FUNCTIONS or not plain:
                 raise QueryRefused("word" if text in _REFUSED_WORDS else "function")
@@ -786,6 +827,26 @@ class _Reader:
             return after_a_value and (word, before) != ("is", "not")
         return after == "(" and not level.naming            # EXISTS, COALESCE, NULLIF, GREATEST, LEAST
 
+    def _in_a_phrase(self, level: _Level, word: str, after_kind: str, after: str) -> bool:
+        """Is ``word`` a word of NULLS FIRST, NULLS LAST or AT TIME ZONE? In any other place it is a name, and a column
+        may have it (``time``), so none of these is in ``_KEYWORDS``. What PostgreSQL would read here as a construction
+        that this door does not read is refused, with the sentence that says what to write."""
+        before = self._before
+        if word == "natural" and level.clause == "from" and self._ended and after in _JOINS:
+            raise QueryRefused("join")
+        if word in ("rows", "range", "groups") and level.opener == "over" and (
+                self._ended or before in ("(", "asc", "desc", "first", "last")):
+            raise QueryRefused("frame")
+        if word == "nulls":
+            return level.ordering and (self._ended or before in ("asc", "desc")) and after in ("first", "last")
+        if word in ("first", "last"):
+            return before == "nulls"
+        if word == "at":
+            return self._ended and not level.naming and (after, self._then) == ("time", "zone")
+        if word == "zone" and before == "time" and after_kind != "string":
+            raise QueryRefused("zone")
+        return (before, word) in (("at", "time"), ("time", "zone"))
+
     def _keyword(self, level: _Level, word: str, after: str) -> None:
         said, ended = word.upper(), word in _VALUES
         if ended:
@@ -815,6 +876,7 @@ class _Reader:
         level.operand += _COSTS.get(word, 0)
         if word == "by" or word in _CLAUSE_ENDS or word == "select":
             level.sorting = word == "by"
+            level.ordering = (self._before, word) == ("order", "by")
             level.keys += level.sorting
         if word == "not":
             ended = self._ended                             # ``a NOT BETWEEN``: ``a`` still ended
@@ -831,8 +893,13 @@ class _Reader:
                 self._selected(level)                       # the one before a UNION
         elif word == "from" and not (self._before == "distinct" and self._before_that in ("is", "not")):
             level.clause, level.condition = word, False
-        elif word == "on" or word in _JOINS:
-            level.condition = word == "on"
+        elif word in ("on", "using") or word in _JOINS:
+            if word in ("on", "using") and level.clause == "from":
+                level.waiting -= 1
+                if level.waiting < 0:
+                    raise QueryRefused("join")
+            level.waiting += word == "join" and self._before != "cross"
+            level.condition = word == "on" or word == "using" and level.condition
             self._full += word == "full"
             self._joins += word == "join"
             level.joined = level.joined or word == "join"
@@ -843,6 +910,7 @@ class _Reader:
             if level.must and not level.query and (
                     (level.said, level.held) != (2, "query") or word not in _AFTER_A_QUERY):
                 raise QueryRefused("parentheses")           # ``(a where …)``, ``(a union select …)``
+            self._joined(level)
             level.clause = ""
             level.offset = level.offset or word == "offset"
             level.query = level.query or level.kind in ("group", "tables", "in")

@@ -29,7 +29,9 @@
   of `to_char` is written in quotes, and a row is compared and never cast, counted or sorted by. One that a table
   holds is counted each time a sign, a cast, a call or a column uses it. What the count lets through is 130 megabytes
   at most for one row, by an estimate. Parentheses in a `FROM` hold a
-  join or a query, as in PostgreSQL, and are refused around one table. A statement has at most 16 joins and 1,000
+  join or a query, as in PostgreSQL, and are refused around one table; a query with no name after it is given one.
+  `NULLS LAST`, `AT TIME ZONE` with a zone in quotes and `.5` are read; a window frame, `NATURAL JOIN`, a JOIN with no
+  `ON` and the unit of an interval out of its quotes are refused with the sentence that says what to write. A statement has at most 16 joins and 1,000
   of `AND`, `OR` and `NOT`, and `NOT` does not follow `NOT`. It runs in a
   read-only transaction whose mode, timeout, `search_path` (which must be empty) and login are asked before
   it, and in which the two hashes that keep rows in memory without a bound (`enable_hashagg`, `enable_hashjoin`)

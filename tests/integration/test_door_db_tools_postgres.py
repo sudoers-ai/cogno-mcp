@@ -27,6 +27,7 @@ import pytest
 
 from cogno_mcp.door import DatabaseTools, DoorCall, QueryLimits, ReadableTable, db_tools
 from cogno_mcp.door.db_tools import DB_QUERY, ScopedQuery, scoped_query
+from tests.unit.door_statements import STATEMENTS
 
 DSN_VARIABLE = "COGNO_MCP_TEST_DB_DSN"
 DATABASE = "cogno_mcp_door_test"
@@ -503,4 +504,24 @@ async def test_an_error_does_not_say_the_value_it_met(schema, caplog):
 ], ids=["aggregates", "with", "outer-join", "parentheses", "union", "union-inside", "row-in", "rows", "exists", "distinct-from",
         "distinct-on", "count-rows", "case", "windows", "casts", "calls", "dates", "like", "scalar"])
 async def test_what_the_reader_writes_is_read_by_the_server(schema, sql, expected):
+    assert await rows(schema, sql) == expected
+
+
+@pytest.mark.parametrize("sql", STATEMENTS)
+async def test_what_a_person_asks_is_never_a_syntax_error(schema, sql):
+    """Whatever the door lets through of these, the server reads, and answers."""
+    answer = await ask(schema, sql)
+    assert (answer.detail or {}).get("code") != "syntax", sql
+    assert answer.is_error is False, answer.text
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("select id from (select 1 id from orders union all select null) x order by id nulls first", [[None], [1]]),
+    ("select id from (select 1 id from orders union all select null) x order by id desc nulls last", [[1], [None]]),
+    ("select .5 + .25, total * .5 from orders", [["0.75", "5.250"]]),
+    ("select timestamptz '2031-01-02 10:00+00' at time zone 'America/Lima' from orders", [["2031-01-02 05:00:00"]]),
+    ("select count(*) from (select id from parts), (select 1) where id < 9", [[8]]),
+    ("select count(*) from (((select id from parts) union (select id from orders)))", [[1000]]),
+], ids=["nulls-first", "nulls-last", "point", "zone", "two-unnamed", "unnamed-union"])
+async def test_a_phrase_says_to_the_server_what_it_says_to_a_person(schema, sql, expected):
     assert await rows(schema, sql) == expected
