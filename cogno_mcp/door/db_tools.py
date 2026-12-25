@@ -74,7 +74,7 @@ ANSWERS: "Mapping[str, str]" = MappingProxyType({
     "word": "only reading is accepted: the statement holds a word of another kind of statement",
     "function": "only the functions named in this tool's description can be called",
     "type": "only a plain type can follow a cast",
-    "parentheses": "the parentheses do not match",
+    "parentheses": "parentheses must match, and in a FROM, a WITH or a UNION they may only wrap a join or a sub-query",
     "nested": "the statement is nested too deep; write it with fewer parentheses inside one another",
     "too_many": "the statement names or carries too many things: select fewer columns, name them instead of using *, "
                 "or ask for less in one statement",

@@ -934,6 +934,18 @@ def test_the_forms_a_parenthesis_takes_where_a_table_stands(form, place):
     assert fits(sql) and fits(asked(sql, **ROOM), before_16=True)
 
 
+def test_the_refusal_of_parentheses_is_true_of_both_things_it_is_said_of():
+    """They do not match, or they stand around one table."""
+    said = set()
+    for sql in ("select (id from orders", "select id from orders)", "select id from (orders)", "with x as (orders) select 1 from x",
+                "select id from orders union (orders)"):
+        with pytest.raises(QueryRefused) as refused:
+            scoped(sql)
+        said.add(str(refused.value))
+    sentence, = said
+    assert "must match" in sentence and "in a FROM, a WITH or a UNION they may only wrap a join or a sub-query" in sentence
+
+
 def test_a_query_in_parentheses_keeps_its_own_order_and_limit():
     for end in ("order by id, 1", "limit 1", "offset 1", "union select 1 from orders", "intersect (select 1)"):
         assert asked(f"select 1 from ((select id from orders) {end}) x")
