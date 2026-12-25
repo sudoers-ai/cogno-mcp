@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- feat(door): `cogno_mcp.door` — the library now also owns what stands behind a host's own MCP
+  endpoint, where an outside agent comes in. First piece, `door.packages`: `ToolPackage`,
+  `OpenPackage`, `DoorCall`, `PackageAnswer` and `open_packages`, the seam by which a set of tools
+  enters the door for one message. A package that fails to open is closed alone and logged by name
+  and exception type (`agent_package_failed`, the library's first log event).
+
 ## 0.1.3 — 2026-11-11
 
 - fix(transports): when the `mcp` SDK is installed but fails to import (e.g. an incompatible

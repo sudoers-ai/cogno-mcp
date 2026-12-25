@@ -9,7 +9,12 @@
 > Want to see the whole organism running? Try the live Cogno on
 > WhatsApp, or explore the ecosystem: https://github.com/sudoers-ai
 
-**Bridge an MCP server's tools to the Cogno tool contract.**
+**Bridge an MCP server's tools to the Cogno tool contract — and keep the door an outside agent comes
+in by.**
+
+This library owns two things. `MCPDispatcher` lets your agent use an MCP server's tools; that is what
+most of this page describes. [The door](#the-door--the-other-direction) is the opposite side: what a
+host needs when somebody else's agent uses the tools *it* offers.
 
 The third tool source for the Cogno stack — alongside in-process skills
 ([`cogno-cortex`](https://github.com/sudoers-ai/cogno-cortex)) and the host's native
@@ -130,6 +135,18 @@ dispatcher = CompositeDispatcher([cortex_dispatcher, mcp_dispatcher, native_disp
 ```
 
 The `ToolDispatcher` contract is the unifier — skill / MCP / native are just sources.
+
+## The door — the other direction
+
+Everything above looks outwards: a server's tools, used by your agent. This library also owns the
+**door**: what stands behind a host's own MCP endpoint when a person lets *their* agent in. The
+endpoint, the link and its secret, who may hold one, and every sentence a person reads are the
+host's.
+
+- **`cogno_mcp.door.packages`** — how a set of tools enters the door: a `ToolPackage` is asked on
+  every message what this link may use now, and one that fails is closed alone.
+
+Neither the MCP SDK nor a database is needed. See [`docs/DOOR.md`](docs/DOOR.md).
 
 ## The Cogno ecosystem
 

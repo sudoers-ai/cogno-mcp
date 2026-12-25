@@ -69,7 +69,12 @@ dispatcher = CompositeDispatcher([cortex_dispatcher, mcp_dispatcher, native_disp
 The persona declares modules **by name**; the host resolves each to a source and
 composes. The `ToolDispatcher` contract is the unifier.
 
-## 6. What stays yours
+## 6. The door
+
+If your host has an MCP endpoint of its own, for the agent of a person you let in, `cogno_mcp.door`
+is what stands behind it. It has its own page: `docs/DOOR.md`.
+
+## 7. What stays yours
 
 The MCP servers themselves (the verticals / product — `cogno-praxis`), auth + key
 rotation, connection pooling/reconnection policy, persona selection, metering
