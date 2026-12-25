@@ -17,7 +17,8 @@ from typing import NamedTuple
 
 import pytest
 
-from cogno_mcp.door import QueryLimits, QueryRefused, db_tools
+from cogno_mcp.door import QueryLimits, QueryRefused, ReadableTable, db_tools
+from cogno_mcp.door.db_tools import scoped_query
 from tests.unit.test_door_db_tools import TABLES, asked, refusal
 
 #: A host's limits, wide enough for the length to be what bounds a random statement.
@@ -1054,6 +1055,25 @@ def test_a_question_with_a_cast_to_numeric_is_let_through():
                    "n, round((100.0 * (t - before) / nullif(before, 0))::numeric, 1) change, best, round(t::numeric / n, 2) mean "
                    "from ranked where best <= 12 order by city, m")[1] is None
     assert counted(f"select {', '.join(['o.*'] * 12)}, round(total::numeric, 2) from orders o")[1] is None, "sixty columns"
+
+
+def test_two_wide_tables_and_a_cast_to_numeric_are_too_many_columns_and_the_sentence_says_what_to_do():
+    """``a.*, b.*`` is 80 columns here. With no cast it is a plain question. With one, each of the 80 may hold the
+    longest number there is, and a row of the answer would be 112 megabytes: so it is refused, and what the sentence
+    asks for, fewer columns by their names, is let through."""
+    tables = [ReadableTable(name, {f"c{at}": "text" for at in range(40)}, "company") for name in ("paid", "sent")]
+
+    def said(columns, cast="round(a.c1::numeric, 2)"):
+        try:
+            scoped_query(f"select {columns}, {cast} from paid a join sent b on b.c0 = a.c0", scope="acme", tables=tables, limits=WIDE)
+        except QueryRefused as refused:
+            return str(refused)
+        return None
+    assert said("a.*, b.*", cast="a.c1") is None
+    sentence = said("a.*, b.*")
+    assert sentence == db_tools.ANSWERS["too_many"]
+    assert "select fewer columns" in sentence and "name them instead of using *" in sentence
+    assert said(", ".join(f"a.c{at}, b.c{at}" for at in range(25))) is None, "fifty of them, by name"
 
 
 # ───────────────────────────── the shapes that build most ─────────────────────────────

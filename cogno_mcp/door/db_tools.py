@@ -76,7 +76,8 @@ ANSWERS: "Mapping[str, str]" = MappingProxyType({
     "type": "only a plain type can follow a cast",
     "parentheses": "the parentheses do not match",
     "nested": "the statement is nested too deep; write it with fewer parentheses inside one another",
-    "too_many": "the statement names too many things; ask for less in one statement",
+    "too_many": "the statement names or carries too many things: select fewer columns, name them instead of using *, "
+                "or ask for less in one statement",
     "row": "a whole row is not a value here: name its columns, or compare it with another row",
     "number": "a number has at most 40 digits and an exponent of at most 40, in quotes too",
     "text": "a text in quotes has at most 2000 characters",
