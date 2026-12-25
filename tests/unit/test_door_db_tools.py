@@ -665,7 +665,7 @@ def test_reading_costs_what_the_statement_is_long():
     bounds = dict(max_statement_chars=100_000, max_nesting=100, max_terms=10_000)
     began = time.process_time()
     for sql in ("select " + "case when " * 9000 + "id from orders", "select (" + "case " * 19000 + ") from orders",
-                "select " + "(" * 99 + "1" + ")" * 99 + "+ 1" * 9900 + " from orders",
+                "select " + "(" * 99 + "1" + ")" * 99 + "+ 1" * 500 + ", 1" * 900 + " from orders",
                 "select " + "not " * 24000 + "id from orders",
                 "select " + "id in (1) and " * 4900 + "true from orders"):
         assert asked(sql, **bounds)

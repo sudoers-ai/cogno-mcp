@@ -330,16 +330,30 @@ _MAX_COPIED = 1
 #: all that is in it: each one inside another doubles the plannings. Two say «who has them all».
 _MAX_EXISTS = 2
 #: How long, in characters, a statement may be once every copy the server makes is written out
-#: (``_Reader.written_out``). A copy costs a server some hundred bytes a character, so this is some ten
-#: megabytes. It is the ceiling of ``max_statement_chars``, so what is refused here is refused for its copies.
+#: (``_Reader.written_out``). It is the ceiling of ``max_statement_chars``, so what is refused here is refused for
+#: its copies. A character copied is some hundred bytes in a server, and what ``_COSTS`` and ``_CELL`` add is
+#: priced at 1,300 bytes each at most, for the longest number there is: so all of it is some 130 megabytes.
 _MAX_WRITTEN_OUT = _CEILINGS["max_statement_chars"]
 #: The most columns PostgreSQL gives one query.
 _MOST_COLUMNS = 1_664
-#: What each of these adds to that length. A server multiplies and divides every digit of a number by every
-#: digit of the other, a deviation squares each number and takes a root, and a clock is looked at only
-#: between two of them; ``'1e60000'::numeric + 1`` has sixty thousand digits. So: a hundred in a statement.
-_DIGIT_BY_DIGIT: "Mapping[str, int]" = MappingProxyType({
-    "*": 1_000, "/": 1_000, "%": 1_000, "stddev": 5_000, "variance": 5_000})
+#: What each of these adds to that length, once for each copy of it. The agent writes no long number, but a table
+#: may hold one, a cast of a text that a table holds (``'1e99999'`` in the middle of a hash) is one, and products of
+#: products are. The longest has 131,072 digits before its point and 16,383 after: 74 kilobytes, and 147 as a
+#: text. Each sign, cast and call makes a value of its own, and all those of a row are held until the row ends. A
+#: cast from or to a text writes it twice, a call may hold a sum of it (295 kilobytes) and ILIKE a copy in lower
+#: case. A product is dearer: it goes over every digit of one number for each digit of the other, a deviation
+#: squares each and takes a root, and a clock is looked at only between two of them. So: a hundred in a statement.
+_COSTS: "Mapping[str, int]" = MappingProxyType({
+    "*": 1_000, "/": 1_000, "%": 1_000, "stddev": 5_000, "variance": 5_000,
+    "+": 100, "-": 100, "::": 100, "cast": 100, "coalesce": 100, "nullif": 100, "greatest": 100, "least": 100,
+    "ilike": 300, **{name: 300 for name in FUNCTIONS - {"stddev", "variance"}}})
+_CAST_COSTS: "Mapping[str, int]" = MappingProxyType({"text": 300, "numeric": 200})
+#: From how many products on a number may be long: each one of another doubles the digits, and seven make five
+#: thousand out of forty.
+_PRODUCTS = 8
+#: What each column costs then, for each step that holds it, and each column of the answer besides: that row is
+#: kept twice, and measured as a text.
+_CELL, _ANSWER_CELL = 150, 700
 #: A number with an exponent, inside a text: ``'1e130000'::numeric::text`` is so many characters, and a
 #: planner that works out what is constant keeps them in each copy.
 _EXPONENT = re.compile(r"[0-9._]e[-+]?[0-9][0-9_]{2}", re.I)
@@ -380,6 +394,9 @@ class _Level:
     #: Of the FROM being read: its tables, their aliases, and the columns they have in all.
     names: "set[str]" = field(default_factory=set)
     width: int = 0
+    given: int = 0              #: …and those of them that a query of the agent's gives, and no table
+    keys: int = 0               #: what an ORDER BY, a GROUP BY and the like sort by: a column more, each
+    sorting: bool = False       #: …and the commas here separate such
     steps: int = 0              #: the tables and the windows: a plan has a step for each…
     stars: "list[str]" = field(default_factory=list)    #: …and this is whose columns its ``*`` stand for
     columns: int = 0            #: the most columns a query of this level gives
@@ -401,6 +418,8 @@ class _Reader:
         self._listed = frozenset(name for table in tables for name in (table.name, *table.columns))
         self._limits = limits
         self._widths = {table.name: len(table.columns) for table in tables}     # and each WITH, as it ends
+        self._withs: "set[str]" = set()
+        self._cells = self._products = 0        # what a long number would be held in; what makes one
         self.out: "list[str]" = []
         self.tables: "set[str]" = set()         # every name that stood where a table's does
         self._levels = [_Level("statement")]
@@ -450,6 +469,8 @@ class _Reader:
         if self._exponent and self._to_numeric:             # SUBSTR may take the number out of the text
             raise QueryRefused("number")
         self._selected(whole := self._levels[0])            # what is in a CASE nobody ended is no statement
+        long = self._to_numeric or self._products >= _PRODUCTS
+        whole.built += (self._cells * _CELL + whole.columns * _ANSWER_CELL) * long
         # a column FULL JOIN … USING merges is written as one of each table, wherever it is named
         self.written_out = (whole.built + whole.operand) * (1 + self._full)
         if self.written_out > _MAX_WRITTEN_OUT:
@@ -476,7 +497,9 @@ class _Reader:
             level.width if star in level.names or not star else _MOST_COLUMNS for star in level.stars)
         level.built += (columns + level.width) * max(level.steps, 1) * level.depth
         level.columns = max(level.columns, min(columns, _MOST_COLUMNS))
+        self._cells += (min(columns, _MOST_COLUMNS) + level.given + level.keys) * max(level.steps, 1)
         level.items, level.width, level.steps, level.names, level.stars = 1, 0, 0, set(), []
+        level.given, level.keys = 0, 0
 
     # — values
 
@@ -515,16 +538,18 @@ class _Reader:
             self._new_operand(level)
             level.condition = False
             level.items += level.kind == "in" or level.clause == "select"
+            level.keys += level.sorting
             if level.kind == "group" and not level.query:
                 level.row = True
         elif text == "." and self._before != _A_NAME:
             self._item = ""
         elif text == "*" and self._before != "(":           # ``count(*)``
             self._count()
-        if text in _DIGIT_BY_DIGIT and self._ended and after not in (",", "from", ")"):     # …or it is a star
-            level.operand += _DIGIT_BY_DIGIT[text]
-        elif text == "*":
+        if text == "*" and not (self._ended and after not in (",", "from", ")")):
             self._star(level, after)
+        elif text in _COSTS:
+            level.operand += _COSTS[text]
+            self._products += text in ("*", "/")
         self._write("%%" if text == "%" else text, text)
         self._type_next = text == "::"
 
@@ -547,7 +572,10 @@ class _Reader:
             kind = "in"
         else:
             kind = "group"
+        # …of a GROUP BY or of a DISTINCT ON
+        sorting = kind == "list" and (opener == "by" or (opener, self._before_that) == ("on", "distinct"))
         self._levels.append(_Level(kind, opener, clause, query=kind == "query", cast=opener == "cast",
+                                   sorting=sorting, keys=sorting,
                                    # two at once may be a query made of queries
                                    depth=level.depth + (after in ("select", "with", "("))))
 
@@ -579,15 +607,18 @@ class _Reader:
         if level.query:
             self._selected(level)
             parent.columns = max(parent.columns, level.columns)
-            level.width, level.steps = level.columns, 1
+            level.width, level.steps, level.given, level.keys = level.columns, 1, level.columns, 0
         if level.opener == "as" and parent.clause == "with":
             self._widths[parent.cte] = max(level.width, self._widths.get(parent.cte, 0))
+            self._withs.add(parent.cte)
         elif parent.naming or not level.query:
             parent.width += level.width
+            parent.given += level.given
+            parent.keys += level.keys
             parent.steps += level.steps
             parent.names |= level.names
         if parent.naming and level.kind == "list" and level.opener != "using":  # a call, where a table stands
-            parent.width, parent.steps = parent.width + 1, parent.steps + 1
+            parent.width, parent.steps, parent.given = parent.width + 1, parent.steps + 1, parent.given + 1
         if level.kind == "in":
             parent.operand *= level.items
         parent.operand += (level.built + level.operand) * (2 if level.opener == "exists" else 1)
@@ -608,6 +639,7 @@ class _Reader:
         plain = self._before not in (".", "as")             # after either, any word is a name
         if self._type_next:
             self._type_next = False
+            level.operand += _CAST_COSTS.get(text, 0)
             self._to_numeric = self._to_numeric or text == "numeric"
             # cut where it is made: a text that holds a text doubles its quotes, each time
             self._write(f"varchar ( {self._limits.max_bytes} )" if text == "text" else text, _A_TYPE,
@@ -620,7 +652,8 @@ class _Reader:
             if text not in FUNCTIONS or not plain:
                 raise QueryRefused("word" if text in _REFUSED_WORDS else "function")
             self._count()
-            level.operand += _DIGIT_BY_DIGIT.get(text, 0)
+            level.operand += _COSTS[text]
+            self._products += text in ("stddev", "variance")
             self._write(f"pg_catalog.{text}", text)
         elif (text in _REFUSED_WORDS and text not in self._listed) or len(text) > _MAX_WORD:
             raise QueryRefused("word" if text in _REFUSED_WORDS else "characters")
@@ -637,6 +670,7 @@ class _Reader:
             level.names.add(text)
             if not self._ended and self._before != "as":    # …or it is the alias of what ended
                 level.width, level.steps = level.width + self._widths.get(text, 0), level.steps + 1
+                level.given += self._widths[text] if text in self._withs else 0
         table = not dotted and (after == "." or level.naming)
         if table:
             self.tables.add(text)
@@ -685,6 +719,10 @@ class _Reader:
                 level.built += level.base
             self._new_operand(level)
         level.steps += word == "over"
+        level.operand += _COSTS.get(word, 0)
+        if word == "by" or word in _CLAUSE_ENDS or word == "select":
+            level.sorting = word == "by"
+            level.keys += level.sorting
         if word == "not":
             ended = self._ended                             # ``a NOT BETWEEN``: ``a`` still ended
         elif word == "case":

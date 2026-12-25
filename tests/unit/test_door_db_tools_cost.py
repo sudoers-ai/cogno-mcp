@@ -282,7 +282,7 @@ def test_what_a_server_builds_is_never_more_than_the_door_counted(monkeypatch):
     monkeypatch.setattr(db_tools, "_MAX_COPIED", 1000)
     monkeypatch.setattr(db_tools, "_MAX_EXISTS", 1000)
     passed, refused, large, closest = campaign(20310102, 1500)
-    assert passed > 900 and refused >= large > 20, "both sides of the bound were looked at"
+    assert passed > 800 and refused >= large > 20, "both sides of the bound were looked at"
     assert closest < 2, "the count is near what is built and no blind ceiling"
 
 
@@ -375,7 +375,7 @@ def test_a_star_of_one_table_is_not_dearer_than_its_from_and_one_from_outside_is
     outside = "select 1 from orders o where exists (select {} from buyers b)"
     assert counted(outside.format("o.*"))[0] - counted(outside.format("o.x"))[0] == (1664 - 1) * 2 * 2
     assert counted(outside.format("b.*"))[0] - counted(outside.format("b.x"))[0] == (2 - 1) * 2 * 2
-    assert counted("select o.id * 2 from orders o")[0] - counted("select o.id - 2 from orders o")[0] == 1000, "no star"
+    assert counted("select o.id * 2 from orders o")[0] - counted("select o.id = 2 from orders o")[0] == 1000, "no star"
 
 
 @pytest.mark.parametrize("step", ["select t.*, t.* from ({}) t", "select *, t.* from ({}) t", "select *, * from ({}) t"])
@@ -413,7 +413,7 @@ def test_every_window_hands_on_every_column():
 def test_a_column_that_full_joins_merged_is_counted_for_each_table():
     def merged(joins, sign="full"):
         tables = "".join(f" {sign} join buyers b{at} using (id)" for at in range(joins))
-        return counted(f"select {'id + ' * 800} 1 from orders{tables}")[1]
+        return counted(f"select {'id = 1 or ' * 600} true from orders{tables}")[1]
     assert merged(5) is None and merged(50) == "too_many" and merged(50, "left") is None
 
 
@@ -540,12 +540,20 @@ def test_a_pattern_is_a_text_in_quotes(word):
 
 
 @pytest.mark.parametrize("work, most", [
-    ("id * 2", 97), ("id / 2", 97), ("id % 2", 97), ("total * total", 97), ("stddev(id)", 19), ("variance(id)", 19)])
-def test_the_products_of_a_statement_are_counted(work, most):
-    """Two numbers of many digits: every digit of one by every digit of the other."""
+    ("id * 2", 97), ("id / 2", 97), ("id % 2", 97), ("total * total", 97), ("stddev(id)", 19), ("variance(id)", 19),
+    ("id + 2", 900), ("- id", 900), ("id - 2", 900), ("id::int", 900), ("cast(id as int)", 850), ("id::text", 240),
+    ("id::numeric", 310), ("numeric '1'", 1400), ("round(id)", 310), ("sum(id)", 310), ("max(id)", 310), ("count(*)", 310),
+    ("now()", 310), ("note ilike 'a'", 310), ("coalesce(id, 1)", 800), ("greatest(id, 1)", 800), ("least(id, 1)", 800),
+    ("nullif(id, 1)", 800), ("id", 1400)])
+def test_the_products_of_a_statement_are_counted_and_so_is_every_value_that_is_made(work, most):
+    """Two numbers of many digits: every digit of one by every digit of the other. And what a sign, a cast or a
+    call makes is held until the row ends."""
+    bounds = {**vars(WIDE), "max_statement_chars": 100_000}
+
     def statement(times):
-        return "select " + ", ".join([work] * times) + " from orders"
-    assert asked(statement(most), **vars(WIDE)) and refusal(statement(most + 4), **vars(WIDE)) == "too_many"
+        return "select id from orders having " + " or ".join([work + " > 0"] * times)
+    assert asked(statement(most), **bounds)
+    assert most == 1400 or refusal(statement(most * 6 // 5 + 1), **bounds) == "too_many"
 
 
 def test_a_product_is_counted_each_time_it_is_copied_and_a_star_is_no_product():
@@ -553,6 +561,79 @@ def test_a_product_is_counted_each_time_it_is_copied_and_a_star_is_no_product():
     assert asked(copied.format(pairs(80)), **vars(WIDE)) and refusal(copied.format(pairs(110)), **vars(WIDE)) == "too_many"
     stars = ", ".join(["o.*", "count(*)"] * 100)
     assert asked(f"select distinct on (id) *, {stars}, * from orders o", **vars(WIDE))
+
+
+# ───────────────────────────── a long number that is used many times ─────────────────────────────
+
+#: Two sources of a long number the agent does not write: a text that a table holds, and products of products.
+FROM_A_TEXT = "with w as (select substr(note, 3, 8)::numeric x from orders) "
+NO_NUMBER = FROM_A_TEXT.replace("::numeric", "::int")
+
+
+def squares(times):
+    steps = [f"w{at} as (select x * x x from w{at - 1})" for at in range(1, times)] + [f"w as (select x * x x from w{times - 1})"]
+    return f"with w0 as (select total x from orders), {', '.join(steps)} "
+
+
+@pytest.mark.parametrize("sign", ["- ", "+ ", "- + "])
+def test_a_chain_of_signs_over_a_long_number_is_counted_in_each_copy(sign):
+    """Two characters make a copy of a number of a hundred thousand digits, and a list copies the chain."""
+    def chain(signs, copies):
+        return f"{FROM_A_TEXT} select ({sign * (signs * 2 // len(sign))}x, 1) in ({pairs(copies)}) from w"
+    assert counted(chain(400, 100))[1] == counted(chain(50, 25))[1] == counted(chain(1100, 1))[1] == "too_many"
+    assert len(chain(400, 100)) < 2_600 and counted(chain(30, 25))[1] is None
+
+
+def test_what_makes_a_value_is_counted_in_each_copy_of_a_between_too():
+    for work, cost in (("+ id", 100), ("- id", 100), ("::int", 100), ("::text", 400), ("::numeric", 300)):
+        once, twice = (counted(f"select id {work} {rest} from orders")[0] for rest in ("= 1", "between 1 and 2"))
+        assert cost <= twice - once - (self_long(work) + 20) <= cost + 20, work
+
+
+def self_long(work):
+    return len(work.replace(" ", "")) - 2
+
+
+@pytest.mark.parametrize("long, short", [(FROM_A_TEXT, NO_NUMBER), (squares(8), squares(7))], ids=["cast", "products"])
+def test_each_column_that_can_hold_a_long_number_is_counted(long, short):
+    """Two characters and a comma: one more copy in the row, and one more in each step that carries it."""
+    bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
+    for steps in ("select {} from w", "select {} from (select {} from w) y", "select x from w order by {}",
+                  "select distinct on ({}) x from w", "select x from w group by ({})", "select x from w group by {}",
+                  "select count(*) over (order by {}) from w", "select count(*) over (partition by {}) from w",
+                  "select x from w order by {} limit 1", "select sum(x order by {}) from w"):
+        def columns(many):
+            return steps.replace("{}", ", ".join(["x"] * many))
+        assert counted(long + columns(30), bounds)[1] is None, steps
+        assert counted(long + columns(800), bounds)[1] == "too_many", steps
+        assert counted(short + columns(800), bounds)[1] is None, "CONTROL: numbers as short as they are written"
+    stars = long + "select a.* from w a, w b, w c, w d, w e"
+    assert counted(stars.replace("a.*", ", ".join(["*"] * 40)), bounds)[1] == "too_many"
+
+
+def test_what_each_column_of_a_long_number_costs():
+    """By hand: a column more is 150 in each step that holds it, and 700 in the answer."""
+    def cost(rest):
+        return counted(FROM_A_TEXT + rest)[0]
+    assert cost("select x, x from w") - cost("select x from w") == len(",x") + 1 + 150 + 700
+    assert cost("select x from w order by x, x") - cost("select x from w order by x") == len(",x") + 150
+    assert cost("select x from w order by x") - cost("select x from w") == len("orderbyx") + 150
+    assert cost("select x from w a, w b") - cost("select x from w a") == len(",wb") + 3 * 2 - 2 + 150 * (3 * 2 - 2)
+    assert cost("select x from w, now() n") - cost("select x from w") == len(",now()n") + 300 + 3 * 2 - 2 + 150 * (3 * 2 - 2)
+    assert cost("select x from w, buyers b") - cost("select x from w") == len(",buyersb") + 4 * 2 - 2 + 150 * (2 * 2 - 2)
+    assert cost("select x from (select x from w) y") - cost("select x from w") == (
+        2 * (len("selectxfromw)") + 1 + 2) + len("(y") - len("w") + 150 * 3), "a query is one, what it gives and what it reads"
+
+
+def test_a_question_with_a_cast_to_numeric_is_let_through():
+    """What a person asks has a dozen columns and a few casts, joins and windows."""
+    assert counted("with paid as (select b.city, date_trunc('month', o.date) m, sum(o.total) t, count(*) n from orders o "
+                   "join buyers b on b.id = o.id where o.note not ilike '%test%' group by b.city, date_trunc('month', o.date)), "
+                   "ranked as (select paid.*, lag(t) over (partition by city order by m) before, row_number() over "
+                   "(partition by city order by t desc) best from paid) select city, to_char(m, 'YYYY-MM') m, round(t::numeric, 2) t, "
+                   "n, round((100.0 * (t - before) / nullif(before, 0))::numeric, 1) change, best, round(t::numeric / n, 2) mean "
+                   "from ranked where best <= 12 order by city, m")[1] is None
+    assert counted(f"select {', '.join(['o.*'] * 20)}, round(total::numeric, 2) from orders o")[1] is None
 
 
 # ───────────────────────────── the shapes that build most ─────────────────────────────
@@ -566,8 +647,8 @@ def pairs(how_many):
 
 
 def test_a_list_on_the_left_of_a_list_is_refused():
-    inner = f"({long_sum(40)}, 1) in ({pairs(40)})"
-    assert refusal(f"select (({inner})::int, 1) in ({pairs(40)}) from orders", **vars(WIDE)) == "nested"
+    inner = f"({long_sum(20)}, 1) in ({pairs(20)})"
+    assert refusal(f"select (({inner})::int, 1) in ({pairs(20)}) from orders", **vars(WIDE)) == "nested"
     assert counted(f"select {inner} from orders")[1] is None, "CONTROL: one list is let through"
 
 
@@ -580,10 +661,11 @@ def test_every_value_is_a_term():
 
 
 def test_one_list_builds_no_more_than_is_allowed():
-    """Under the terms alone a long left side and a long list multiply: here by some fifty million."""
+    """Under the terms alone a long left side and a long list multiply: here by some thirty million."""
     bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
-    assert counted(f"select ({long_sum(3000)}, 1) in ({pairs(2500)}) from orders", bounds)[1] == "too_many"
-    assert counted(f"select ({long_sum(3000)}, 1) in ({pairs(1)}) from orders", bounds)[1] is None
+    names = f"coalesce({', '.join(['id'] * 4000)})"
+    assert counted(f"select ({names}, 1) in ({pairs(2500)}) from orders", bounds)[1] == "too_many"
+    assert counted(f"select ({names}, 1) in ({pairs(1)}) from orders", bounds)[1] is None
     assert counted(f"select id from orders where (id, 1) in ({pairs(2500)})", bounds)[1] is None
 
 
@@ -620,8 +702,8 @@ def test_a_query_is_counted_once_for_each_query_around_it():
     (one, _), (two, _) = nested(1), nested(2)
     assert 1900 < two - one < 2200 and nested(20)[1] is None and nested(60)[1] == "too_many"
     in_case, in_call = (counted(f"select (select {each} from orders) from orders")[0]
-                        for each in (f"case when {long_sum(1000)} then 1 end", f"max({long_sum(1000)})"))
-    assert 0 < in_case - in_call < 60, "and a CASE is in the query it is written in"
+                        for each in (f"case when {long_sum(500)} then 1 end", f"max({long_sum(500)})"))
+    assert 0 < in_case + 300 - in_call < 60, "and a CASE is in the query it is written in"
 
 
 @pytest.mark.parametrize("levels", [2, 8, 200])
