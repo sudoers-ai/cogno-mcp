@@ -19,6 +19,7 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import time
 import uuid
 
@@ -261,6 +262,124 @@ def test_the_planner_does_not_multiply_what_is_nested(admin, schema, shape):
     (few_ms, few_long), (many_ms, many_long) = cost(10), cost(16)
     assert many_long < 3 * few_long, "sixteen levels, unfenced, are 64 times the ten"
     assert many_ms < 6 * few_ms + 25
+
+
+# ───────────────────────────── what it builds before it runs ─────────────────────────────
+
+def said_of(admin, text):
+    """What EXPLAIN says of a statement that did NOT go through the door."""
+    return admin.execute(f"EXPLAIN (VERBOSE, SUMMARY, FORMAT JSON) {text}").fetchone()[0][0]
+
+
+NULL_LINK = " is null between false and true"
+
+
+@pytest.mark.parametrize("expression, times", [
+    ("p.id in (1, 2, 3)", 1), ("p.id between 1 and 2", 2), ("(p.id, 1) in ((1, 1), (2, 1), (3, 1))", 3),
+    ("p.id in (p.id + 1, p.id + 2)", 2 + 2), ("(p.id between 1 and 2) between false and true", 4),
+    ("p.id between 1 and 2" + NULL_LINK, 4), ("p.id between 1 and 2" + NULL_LINK * 5, 64),
+    ("p.id between 1 and 2 = true is null in (true, p.id = 1)", 4 + 1)],
+    ids=["array", "between", "rows", "columns", "parentheses", "null-link", "null-links", "equal-link"])
+def test_a_server_writes_an_operand_as_often_as_the_door_counts(admin, schema, expression, times):
+    """The rule the count of the door stands on, in the words of the server: its plan shows every copy."""
+    plan = said_of(admin, f'SELECT {expression} FROM "{schema}".parts p')["Plan"]
+    assert len(re.findall(r"\bp\.id\b", json.dumps(plan["Output"]))) == times
+    reader = db_tools._Reader(listed(schema), limits())
+    try:
+        reader.read(db_tools._tokens(f"select {expression} from parts p", limits()))
+    except db_tools.QueryRefused as refused:
+        assert refused.code == "nested" and "is null" in expression
+    else:
+        assert reader.written_out >= times * len("p.id")
+
+
+def exists_inside(levels, table, inside="exists (select 1"):
+    """Each one tied to the one around it, and none a join in disguise: an OR stands between them."""
+    inner = "true"
+    for at in range(levels, 0, -1):
+        opening = "exists (select 1" if at < 3 else inside
+        inner = f"{opening} from {table} p{at} where p{at}.id = p{at - 1}.id and ({inner} or p{at}.id < 0))"
+    return f"select p0.id, {inner} from {table} p0"
+
+
+def test_exists_inside_exists_no_longer_doubles_the_plannings(admin, schema):
+    def bare(levels):
+        return min(said_of(admin, exists_inside(levels, f'"{schema}".parts'))["Planning Time"] for _ in range(3))
+
+    def through_the_door(levels):
+        sql = exists_inside(levels, "parts", inside="1 = (select count(*)")     # two EXISTS, and the rest is not
+        return min(explained(admin, schema, sql, "SUMMARY")["Planning Time"] for _ in range(3))
+    assert bare(10) > 4 * bare(6), "CONTROL: the server does plan each one twice, and four more are sixteen times"
+    few, many = through_the_door(6), through_the_door(10)
+    assert many < 4 * few + 25
+
+
+def long_sum(values):
+    return "id" + " + 1" * (values - 1)
+
+
+def pairs(how_many):
+    return ", ".join(["(1, 1)"] * how_many)
+
+
+def doubled(levels):
+    names = ["parts", *(f"w{at}" for at in range(levels))]
+    withs = ", ".join(f"{new} as (select * from {old} a, {old} b)" for old, new in zip(names, names[1:]))
+    return f"with {withs} select count(*) from {names[-1]}"
+
+
+HOSTILE = {
+    "list-on-list": (f"select (({long_sum(300)}, 1) in ({pairs(300)})::int, 1) in ({pairs(300)}) from parts", "nested"),
+    "long-list": (f"select ({long_sum(900)}, 1) in ({pairs(400)}) from parts", "too_many"),
+    "null-links": (f"select id between 1 and 2{NULL_LINK * 200} from parts", "nested"),
+    "long-literal": (f"select '{'x' * 4000}' in ({', '.join(['id'] * 400)}) from parts", "too_many"),
+    "trim": ("select btrim(note, note) from orders", "function"),
+    "pattern": ("select id from orders where note like substr(note, 2)", "types"),
+    "products": (f"select {', '.join(['total * total'] * 200)} from orders", "too_many"),
+    "three-exists": (exists_inside(3, "parts"), "nested"),
+    "ten-exists": (exists_inside(10, "parts"), "nested"),
+    "columns": (doubled(20), "too_many"),
+    "full-joins": (f"select {long_sum(900)} from parts" + "".join(
+        f" full join parts p{at} using (id)" for at in range(80)), "too_many"),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(HOSTILE))
+async def test_what_would_build_too_much_never_reaches_the_server(schema, shape):
+    """Refused with the terms and the nesting at their ceilings: by what it builds, and not by its size."""
+    async def never(company):
+        raise AssertionError("a connection was opened")
+
+    sql, code = HOSTILE[shape]
+    tools = DatabaseTools(connect=never, tables=listed(schema), enabled=lambda call: True,
+                          limits=limits(max_terms=10_000, max_nesting=100))
+    opened = await tools.open(DoorCall(link="link-1", identity="person-1", tenant_id="acme", role="MANAGER",
+                                       local=True, request=_no_route))
+    assert (await opened.call(DB_QUERY, {"sql": sql})).detail == {"code": code}
+
+
+@pytest.mark.parametrize("sql", [
+    f"select ({long_sum(500)}, 1) in ({pairs(85)}) from parts",
+    f"select {' and '.join(['exists (select 1 from orders o where exists (select id from parts))'] * 40)} from parts",
+    doubled(7)], ids=["copies", "exists", "columns"])
+def test_the_heaviest_that_is_let_through_is_planned_at_once(admin, schema, sql):
+    began = time.monotonic()
+    explained(admin, schema, sql, "SUMMARY", max_terms=10_000)
+    assert time.monotonic() - began < 2
+
+
+@pytest.mark.parametrize("work", [
+    "('1e60000'::numeric + id) * ('1e60000'::numeric + id) > 0",
+    "('1e130000'::numeric + id) / ('1e60000'::numeric + id) > 0",
+    "('1e130000'::numeric + id) % ('1e60000'::numeric + id) >= 0",
+    "stddev('1e60000'::numeric + id) > 0", "variance('1e60000'::numeric + id) > 0"],
+    ids=["product", "quotient", "rest", "stddev", "variance"])
+async def test_one_product_of_two_numbers_of_many_digits_is_short(schema, work):
+    """Nothing stops it before it ends. A hundred of these are let through in a statement, and twenty of the last two."""
+    began = time.monotonic()
+    said = await rows(schema, f"select {work} from parts where id < 3", bounds=limits(timeout_ms=30_000))
+    assert said == [[True]] * (1 if work.startswith(("stddev", "variance")) else 2)
+    assert time.monotonic() - began < 3
 
 
 # ───────────────────────────── the server's words, and ours ─────────────────────────────
