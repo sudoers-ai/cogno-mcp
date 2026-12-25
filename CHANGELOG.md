@@ -30,7 +30,8 @@
   does; the connection is then closed over it. `QueryLimits`, the scope and the list have no default, and
   each limit has a ceiling; a name that looks like a secret's, in English, Portuguese or Spanish, cannot be
   listed. A failure reaches the agent and the log (`agent_database_failed`) as a closed code and the
-  exception's class.
+  exception's class. `docs/DOOR.md` says what the host's code and the database login have to be before a
+  second company uses it.
 
 ## 0.1.3 — 2026-11-11
 

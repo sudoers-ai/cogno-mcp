@@ -181,22 +181,45 @@ an **empty** `search_path`, and of a login that is no superuser. A connection th
 the preparation without an error; it is found by a mark that only a transaction holds, so a login whose own
 settings already look right does not pass for one.
 
-### What the host has to provide
+### Before a second company uses the door
 
-The library cannot do these, and it does not check them all:
+With one company, a mistake shows that company its own rows. With two, it shows one the rows of the other, and
+one can use up what both wait for. The library keeps its side of each point below; it cannot do any of them for
+you, and it notices only a superuser, a `search_path` that is not empty and a connection that commits by itself.
 
-- **A login that cannot write**: `SELECT` on the listed tables and nothing else, no superuser. The
-  read-only transaction is a second lock, not a reason to give the login more.
-- **An empty `search_path`** for that login (`ALTER ROLE … SET search_path = ''`). The library sets it in
-  every transaction and refuses a session where it did not hold.
-- **A connection that ends when it is closed.** `close()` is called after every statement, and on one that
-  was abandoned with its statement still running: a pool must **discard** that connection and not lend it
-  again. If a pool takes back the others, it has to roll back and reset what was set.
-- **Limits on the login for what a clock does not stop.** A server looks at `statement_timeout` between
-  steps and not inside one function call, and it may go on for a while after the agent was answered: set a
-  `CONNECTION LIMIT`, a `temp_file_limit` and little `work_mem`.
-- **The log of the driver.** The library writes a code and a class; what a driver logs under its own name is
-  configured by you.
+**Your code, in front of the package**
+
+- **The company comes from the link and from nowhere else.** `DoorCall.tenant_id` is what the link's own record
+  says, and never an argument, a header or a word of the agent's.
+- **The role, the switch and the link are read again on every message.** `enabled` is asked each time: answer it
+  from the store, and not from what was true when the agent connected.
+- **A new connection for each statement, with `autocommit` off, that ends when it is closed.** `close()` is called
+  after every statement, and on one that was abandoned with its statement still running: a pool must **discard**
+  that one and not lend it again, and roll back and reset what was set on the others.
+- **A quota for each company.** The places of `max_concurrent` are common to all, so a company that keeps them
+  busy makes the others wait, each on its own clock. Count statements and seconds by company before the package
+  is asked.
+- **A driver that logs nothing.** The library writes a code and a class; what a driver logs under its own name
+  quotes the statement and the values it met, and you configure it.
+
+**The login of the database**
+
+- **`SELECT` on the listed tables, and nothing else.** The read-only transaction is a second lock, not a reason to
+  give the login more. It is a member of no role, because it would have whatever that role is given later, and it
+  has neither `SUPERUSER` nor `BYPASSRLS`. It owns none of the tables: a policy does not hold for an owner.
+- **Row-level security as the second lock**: on each listed table, a policy for this login over the company that
+  `connect(company)` sets on the connection. The door already reads one company; the policy is for the day one of
+  the two is wrong. Turning it on changes what every other login of the table sees, so theirs comes first.
+- **An empty `search_path`** (`ALTER ROLE … SET search_path = ''`). The library sets it in every transaction too,
+  and refuses a session where it did not hold.
+- **A `CONNECTION LIMIT` a little above `max_concurrent`.** A server looks at `statement_timeout` between steps and
+  not inside one function call, so an abandoned statement may hold its connection for a while after its place was
+  given away.
+- **A `temp_file_limit` and little `work_mem`.** Each sort and each hash of a statement may use `work_mem` whole;
+  what does not fit goes to disk until `temp_file_limit` stops it.
+- **`jit = off`.** To compile a long expression may take longer than to run it, and the clock waits meanwhile.
+- **A ceiling on the memory of the server's processes, from the operating system.** The settings above bound sorts
+  and files; none of them bounds the size of a value or of a row.
 
 ### What you decide
 
@@ -240,4 +263,5 @@ levels and a few hundred terms.
 Refused before the database is reached: `statement`, `too_long`, `characters`, `word`, `function`, `type`,
 `parentheses`, `nested`, `too_many`, `row`, `no_table`, `unknown_table`, `unknown_tool`, `local_only`. After:
 `timeout`, `unavailable`, `session`, `syntax`, `unknown_name`, `ambiguous_name`, `grouping`, `types`,
-`division_by_zero`, `not_allowed`, `too_large`, `failed`. `ANSWERS` holds the sentence of each.
+`division_by_zero`, `not_allowed`, `too_large`, `failed`. `ANSWERS` holds the sentence of each. A pattern of
+`LIKE` that is not in quotes gets `types` too, before the database is reached.
