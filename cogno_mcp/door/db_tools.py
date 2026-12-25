@@ -314,7 +314,7 @@ _MAX_COPIED = 1
 _MAX_EXISTS = 2
 #: How long, in characters, a statement may be once every copy the server makes is written out
 #: (``_Reader.written_out``). A copy costs a server some hundred bytes a character, so this is some ten
-#: megabytes. It is the ceiling of ``max_statement_chars``: a statement that copies nothing always fits.
+#: megabytes. It is the ceiling of ``max_statement_chars``, so what is refused here is refused for its copies.
 _MAX_WRITTEN_OUT = _CEILINGS["max_statement_chars"]
 #: The most columns PostgreSQL gives one query.
 _MOST_COLUMNS = 1_664
@@ -323,6 +323,10 @@ _MOST_COLUMNS = 1_664
 #: between two of them; ``'1e60000'::numeric + 1`` has sixty thousand digits. So: a hundred in a statement.
 _DIGIT_BY_DIGIT: "Mapping[str, int]" = MappingProxyType({
     "*": 1_000, "/": 1_000, "%": 1_000, "stddev": 5_000, "variance": 5_000})
+#: A number with an exponent, inside a text: ``'1e130000'::numeric::text`` is so many characters, and a
+#: planner that works out what is constant keeps them in each copy.
+_EXPONENT = re.compile(r"[0-9._]e[-+]?[0-9][0-9_]{2}", re.I)
+_LONG_NUMBER = 5_000
 
 
 def _in_quotes(tokens: "list[tuple[str, str]]") -> bool:
@@ -350,6 +354,7 @@ class _Level:
     copies: int = 0
     deepest: int = 0            #: …and in this whole level.
     between: bool = False       #: a BETWEEN waits for the AND of its own
+    base: int = 0               #: in a CASE: the length of what stands before the first WHEN
     items: int = 1              #: what the commas of a list, or of a select list, separate
     depth: int = 1              #: the queries around: a planner copies each one whole before it reads it
     #: The characters, with the copies written out, of the operand being read…
@@ -402,6 +407,7 @@ class _Reader:
                 except UnicodeEncodeError:
                     raise QueryRefused("characters") from None
                 self._count()
+                self._levels[-1].operand += _LONG_NUMBER * bool(_EXPONENT.search(text))
                 self._write(text.replace("%", "%%"), _A_VALUE, ended=True)
             elif kind == "number":
                 self._count()
@@ -416,9 +422,7 @@ class _Reader:
             raise QueryRefused("type")
         if self._open:
             raise QueryRefused("parentheses")
-        while len(self._levels) > 1:                        # a CASE that was never ended
-            self._leave()
-        self._selected(whole := self._levels[0])
+        self._selected(whole := self._levels[0])            # what is in a CASE nobody ended is no statement
         # a column FULL JOIN … USING merges is written as one of each table, wherever it is named
         self.written_out = (whole.built + whole.operand) * (1 + self._full)
         if self.written_out > _MAX_WRITTEN_OUT:
@@ -627,6 +631,9 @@ class _Reader:
         elif word == "and" and level.between:
             level.between = False
         elif word in _NEW_OPERAND:
+            if word == "when":                              # a constant is copied into each comparison
+                level.base = level.base or level.operand
+                level.built += level.base
             self._new_operand(level)
         level.steps += word == "over"
         if word == "not":

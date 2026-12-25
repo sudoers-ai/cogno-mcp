@@ -146,11 +146,12 @@ class Writer:
         return inside(f"{word} {operand.text}", operand, binds=binds, left=binds, shut=False)
 
     def case(self, room, levels):
-        base, when, then, other = (self.expression(room // 5, levels) for _ in range(4))
-        text = f"when {when.text} then {then.text} else {other.text} end"
+        base, other = self.expression(room // 5, levels), self.expression(room // 5, levels)
+        whens = self.some(room // 2, lambda room: self.expression(room, levels))
+        text = " ".join(f"when {each.text} then 1" for each in whens) + f" else {other.text} end"
         if self.rng.random() < .5:
-            return inside(f"case {text}", when, then, other)
-        return inside(f"case {base.text} {text}", base, when, then, other)
+            return inside(f"case {text}", *whens, other)
+        return inside(f"case {base.text} {text}", times(base, len(whens)), *whens, other)
 
     def call(self, room, levels):
         name = self.rng.choice(("coalesce", "greatest", "round", "max", "nullif"))
@@ -347,6 +348,25 @@ def test_a_star_costs_the_columns_it_stands_for(sql, columns, steps):
     assert counted(sql.format("*"))[0] - counted(sql.format("1"))[0] == (columns - 1) * steps
 
 
+def test_what_a_plain_statement_costs_is_its_length_and_its_columns():
+    """By hand: the characters, twice inside a query; and of each query one, what it gives and what it reads."""
+    one = len("selectidfromorders") + 1 + (1 + 5)
+    assert counted("select id from orders")[0] == one
+    assert counted("select id from orders union all select id from orders")[0] == 2 * one - 1 + len("unionall")
+    assert counted("with w as (select id from orders) select id from w")[0] == (
+        2 * (one + len(")")) + len("withwas(") + len("selectidfromw") + 1 + (1 + 1))
+    assert counted("select o.id, city from orders o, (buyers cross join (select city c from buyers) x)")[0] == (
+        2 * (len("selectcitycfrombuyers)") + 1 + (1 + 2))
+        + len("selecto.id,cityfromorderso,(buyerscrossjoin(x)") + 1 + (2 + 5 + 2 + 1) * 3)
+
+
+def test_the_longest_statement_that_is_let_through():
+    bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
+    room = 100_000 - counted("select '' from orders")[0]
+    assert counted(f"select '{'x' * room}' from orders", bounds) == (100_000, None)
+    assert counted(f"select '{'x' * (room + 1)}' from orders", bounds) == (100_001, "too_many")
+
+
 def test_a_star_of_one_table_is_not_dearer_than_its_from_and_one_from_outside_is_the_dearest():
     of_two = "select {} from orders o join buyers b on o.id = b.id"
     assert counted(of_two.format("b.*"))[0] - counted(of_two.format("b.x"))[0] == 2 * (7 - 1)
@@ -488,10 +508,27 @@ def test_a_literal_is_copied_whole():
     assert counted(f"select {text} in ({', '.join(['id'] * 40)}) from orders")[1] == "too_many"
 
 
+def test_what_a_case_compares_is_copied_into_each_when():
+    def case(whens, base):
+        return counted(f"select case {base} " + "when id then 1 " * whens + "end from orders")[1]
+    text = "'" + "x" * 1000 + "'"
+    assert case(20, text) is None and case(150, text) == "too_many" and case(400, "id") is None
+
+
+def test_a_number_with_an_exponent_is_as_long_as_what_it_stands_for():
+    """Eight characters stand for more than a hundred thousand digits."""
+    for text in ("'1e131000'", "'1E+131000'", "'.5e-1_6000'", "'x1e131000'"):
+        copied = f"select ({text}::numeric + 1, 1) in ({{}}) from orders"
+        assert counted(copied.format(pairs(15)))[1] is None, text
+        assert counted(copied.format(pairs(40)))[1] == "too_many", text
+    for text in ("'1e99'", "'number 1'", "'e1000'", "'2031-01-02'"):
+        assert counted(f"select ({text}, 1) in ({pairs(40)}) from orders")[1] is None, text
+
+
 def test_a_query_is_counted_once_for_each_query_around_it():
     """A planner copies a sub-query whole, and with it what is nested in it."""
     def nested(levels):
-        sql = f"select {long_sum(1000)} from orders"
+        sql = f"select '{'x' * 2000}' from orders"         # one word, so its length is what counts
         for _ in range(levels):
             sql = f"select ({sql}) from orders"
         return counted(sql)
