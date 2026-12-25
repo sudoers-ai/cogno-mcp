@@ -66,6 +66,7 @@ ANSWERS: "Mapping[str, str]" = MappingProxyType({
     "number": "a number has at most 40 digits and an exponent of at most 40, in quotes too",
     "text": "a text in quotes has at most 2000 characters",
     "pattern": "the pattern of LIKE and the format of to_char are a text in quotes, written right there",
+    "conditions": "one NOT does not follow another, and a statement has at most 1000 of AND, OR and NOT",
     "trim": "btrim takes one argument: the text whose spaces it removes",
     "no_table": "the statement reads none of the tables db_schema lists",
     "unknown_table": "unknown table; call db_schema without `table`",
@@ -329,6 +330,10 @@ _MAX_COPIED = 1
 #: How many EXISTS may be open at once. A planner that cannot turn one into a join plans it in two ways, with
 #: all that is in it: each one inside another doubles the plannings. Two say «who has them all».
 _MAX_EXISTS = 2
+#: How many AND, OR and NOT a statement may have. A planner turns a NOT round: it writes again each of the
+#: conditions under it, so what is in the parentheses of one is counted once more, as in a query. ``NOT NOT``,
+#: which would do it with no parenthesis to count, is not read.
+_MAX_CONDITIONS = 1_000
 #: How long, in characters, a statement may be once every copy the server makes is written out
 #: (``_Reader.written_out``). It is the ceiling of ``max_statement_chars``, so what is refused here is refused for
 #: its copies. A character copied is some hundred bytes in a server, and what ``_COSTS`` and ``_CELL`` add is
@@ -423,7 +428,7 @@ class _Reader:
         self.out: "list[str]" = []
         self.tables: "set[str]" = set()         # every name that stood where a table's does
         self._levels = [_Level("statement")]
-        self._open = self._terms = self._exists = self._full = 0
+        self._open = self._terms = self._exists = self._full = self._conditions = 0
         self._before = self._before_that = ""
         self._ended = False                     # did a value, or a table, end just before?
         self._type_next = False
@@ -577,7 +582,7 @@ class _Reader:
         self._levels.append(_Level(kind, opener, clause, query=kind == "query", cast=opener == "cast",
                                    sorting=sorting, keys=sorting,
                                    # two at once may be a query made of queries
-                                   depth=level.depth + (after in ("select", "with", "("))))
+                                   depth=level.depth + (after in ("select", "with", "(")) + (opener == "not")))
 
     def _closing(self, after: str) -> None:
         while self._levels[-1].kind == "case":              # never ended: the database will say so
@@ -703,6 +708,10 @@ class _Reader:
         said, ended = word.upper(), word in _VALUES
         if ended:
             self._count()
+        if word in ("and", "or", "not"):
+            self._conditions += 1
+            if self._conditions > _MAX_CONDITIONS or word == self._before == "not":
+                raise QueryRefused("conditions")
         if word in ("in", "between"):
             level.copies += 1
             if level.copies > _MAX_COPIED + (word == "between"):

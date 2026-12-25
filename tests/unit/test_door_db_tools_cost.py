@@ -326,6 +326,43 @@ def test_what_is_in_an_exists_is_counted_twice():
     assert 1.9 < exists / scalar < 2.1
 
 
+# ───────────────────────────── NOT, AND and OR ─────────────────────────────
+
+@pytest.mark.parametrize("sql", [
+    "select not not true from orders", "select id from orders where not not (id = 1)", "select not  NOT id is null from orders",
+    "select id from orders where id = 1 and not not not id = 2", "select id is not not null from orders",
+    "select id from orders where not not exists (select 1)", "select " + "not " * 9000 + "(" + "id = 1 or " * 900 + "true) from orders"])
+def test_one_not_does_not_follow_another(sql):
+    """Each one writes again all the conditions under it, and there is no parenthesis to count."""
+    assert refusal(sql, **{**vars(WIDE), "max_statement_chars": 100_000}) == "conditions"
+
+
+def test_a_not_after_something_else_is_an_ordinary_one():
+    for sql in ("select id from orders where not (not (id = 1))", "select id from orders where not id = 1 and not id = 2",
+                "select id from orders where not note not like 'a%'", "select id from orders where not id is not null",
+                "select id from orders where not exists (select 1 from buyers where not (id = 1 or id in (2)))"):
+        assert asked(sql), sql
+
+
+def test_a_thousand_conditions_in_a_statement():
+    bounds = {**vars(WIDE), "max_statement_chars": 100_000}
+    for sql, each in (("select id from orders where id = 1 {}", "and id = 1 "), ("select id from orders where id = 1 {}", "or id = 1 "),
+                      ("select {} 1 from orders", "not id, "), ("select id = 1 and {} true from orders", "id is not null, "),
+                      ("select {} 1 from orders", "(select id from buyers where id = 1 or id = 2), ")):
+        most = 1000 - sql.count(" and ")
+        assert asked(sql.format(each * most), **bounds) and refusal(sql.format(each * (most + 1)), **bounds) == "conditions", each
+
+
+def test_what_a_not_turns_round_is_counted_once_more_for_each():
+    def turned(levels, conditions=0):
+        return counted(f"select {'not (' * levels}{'id = 1 or ' * conditions}true{')' * levels} from orders",
+                       QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000}))
+    inside = turned(1, 100)[0] - turned(1)[0]
+    assert inside == 2 * 100 * len("id=1or") and turned(5, 100)[0] - turned(5)[0] == 3 * inside
+    assert turned(10, 900)[1] is None and turned(99, 900)[1] == "too_many"
+    assert counted("select not (id = 1) from orders")[0] - counted("select (id = 1) from orders")[0] == len("not") + len("id=1)")
+
+
 # ───────────────────────────── a star, and what a FROM carries ─────────────────────────────
 
 @pytest.mark.parametrize("sql, columns, steps", [
@@ -551,7 +588,7 @@ def test_the_products_of_a_statement_are_counted_and_so_is_every_value_that_is_m
     bounds = {**vars(WIDE), "max_statement_chars": 100_000}
 
     def statement(times):
-        return "select id from orders having " + " or ".join([work + " > 0"] * times)
+        return "select id from orders having " + " = ".join([work] * times)
     assert asked(statement(most), **bounds)
     assert most == 1400 or refusal(statement(most * 6 // 5 + 1), **bounds) == "too_many"
 

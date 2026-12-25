@@ -666,8 +666,8 @@ def test_reading_costs_what_the_statement_is_long():
     began = time.process_time()
     for sql in ("select " + "case when " * 9000 + "id from orders", "select (" + "case " * 19000 + ") from orders",
                 "select " + "(" * 99 + "1" + ")" * 99 + "+ 1" * 500 + ", 1" * 900 + " from orders",
-                "select " + "not " * 24000 + "id from orders",
-                "select " + "id in (1) and " * 4900 + "true from orders"):
+                "select id in (1" + ", 1" * 9000 + ") from orders",
+                "select " + "id in (1) and " * 999 + "true from orders"):
         assert asked(sql, **bounds)
     assert time.process_time() - began < 5
 
@@ -720,6 +720,7 @@ REFUSED = {
     "text": ["select '" + "x" * 2001 + "' from orders"],
     "pattern": ["select to_char(id, note) from orders", "select id from orders where note like note"],
     "trim": ["select btrim(note, 'a') from orders"],
+    "conditions": ["select not not true from orders", "select id from orders where not not not (id = 1)"],
 }
 
 
