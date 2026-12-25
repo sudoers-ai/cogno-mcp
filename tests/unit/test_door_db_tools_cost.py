@@ -363,7 +363,7 @@ def some(rng, most):
 def shape(rng):
     """One of the shapes that build most, of a random size: its kind, its text, the bytes of it, and the code it has
     to have, if it is one that no size lets through."""
-    kind = rng.choice(("signs", "columns", "steps", "calls", "windows", "keys", "products", "copied query", "joins", "dates",
+    kind = rng.choice(("signs", "columns", "zeros", "texts", "steps", "calls", "windows", "keys", "products", "copied query", "joins", "dates",
                        "nots", "not not", "a number in quotes", "a row as a text", "a text", "a format"))
     many, times_ = some(rng, 1200), some(rng, 300)
     copies = ", ".join(["(1, 1)"] * times_)
@@ -375,6 +375,14 @@ def shape(rng):
     if kind == "columns":
         sql = rng.choice(("select {} from w", "select {} from w order by 1", "select 1, {} from w a", "select {} from w limit 9"))
         return kind, LONG + sql.format(", ".join(["x"] * many)), many * (TEXT + ANSWER), None
+    if kind == "zeros":
+        digits = some(rng, 16_383)
+        return (kind, f"with w as (select round(id, {digits}) x from orders) select {', '.join(['x'] * many)} from w",
+                many * 3 * digits, None)
+    if kind == "texts":
+        letters, text, longer = rng.randint(1, 2000), *rng.choice((("'{}'", 1), ("to_char(now(), '{}')", 7)))
+        return (kind, f"with w as (select {text.format('J' * letters)} x from orders) select {', '.join(['x'] * many)} from w",
+                many * 5 * letters * longer, None)
     if kind == "steps":
         steps = some(rng, 30)
         sql = f"select {', '.join(['x'] * many)} from w"
@@ -576,11 +584,11 @@ def test_what_a_plain_statement_costs_is_its_length_and_its_columns():
 
 def test_the_longest_statement_that_is_let_through():
     bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
-    texts = ", ".join(["'" + "x" * 1996 + "'"] * 49)         # each is 2,000 with its quotes, its comma and its column
-    room = 100_000 - counted(f"select {texts}, '' from orders", bounds)[0]
+    texts = ", ".join(["'" + "x" * 1993 + "'"] * 49)
+    room = 100_000 - counted(f"select id in ({texts}, '') from orders", bounds)[0]
     assert 1000 < room < 2000
-    assert counted(f"select {texts}, '{'x' * room}' from orders", bounds) == (100_000, None)
-    assert counted(f"select {texts}, '{'x' * (room + 1)}' from orders", bounds) == (100_001, "too_many")
+    assert counted(f"select id in ({texts}, '{'x' * room}') from orders", bounds) == (100_000, None)
+    assert counted(f"select id in ({texts}, '{'x' * (room + 1)}') from orders", bounds) == (100_001, "too_many")
 
 
 def test_a_star_of_one_table_is_not_dearer_than_its_from_and_one_from_outside_is_the_dearest():
@@ -900,6 +908,27 @@ def test_each_column_that_can_hold_a_long_number_is_counted(long, short):
     assert counted(stars.replace("a.*", ", ".join(["*"] * 40)), bounds)[1] == "too_many"
 
 
+@pytest.mark.parametrize("name", ["round", "trunc"])
+def test_a_number_rounded_to_many_digits_is_long(name):
+    """``round(1, 16000)`` is a 1 and sixteen thousand zeros, in each column of the row as a text."""
+    def columns(digits, many=800):
+        return counted(f"with w as (select {name}(id{digits}) x from orders) select {', '.join(['x'] * many)} from w")[1]
+    for digits in (", 41", ", 16000", ", id", ", - 5", ", 4 + 16000", ", (16000)", ", coalesce(16000, 1)"):
+        assert columns(digits) == "too_many" and columns(digits, 30) is None, digits
+    for digits in ("", ", 0", ", 2", ", 40"):
+        assert columns(digits) is None, digits
+
+
+def test_a_text_and_a_format_of_some_length_are_long_too():
+    """A text of the agent's in each column of a row, and a format whose every letter is seven digits."""
+    def columns(value, many=800):
+        return counted(f"with w as (select {value} x from orders) select {', '.join(['x'] * many)} from w")[1]
+    for value in (f"'{'x' * 101}'", f"'{'é' * 51}'", f"to_char(now(), '{'J' * 101}')", f"lower('{'x' * 101}')", f"text '{'x' * 101}'"):
+        assert columns(value) == "too_many" and columns(value, 30) is None, value
+    for value in (f"'{'x' * 100}'", f"to_char(now(), '{'J' * 100}')", f"note = '{'x' * 2000}'", f"note in ('a', '{'x' * 2000}')"):
+        assert columns(value) is None, value
+
+
 def test_what_each_column_of_a_long_number_costs():
     """By hand: a column more is 150 in each step that holds it, and 700 in the answer."""
     def cost(rest):
@@ -1009,7 +1038,7 @@ def test_a_text_that_holds_an_exponent_is_as_long_as_what_it_could_stand_for():
 def test_a_query_is_counted_once_for_each_query_around_it():
     """A planner copies a sub-query whole, and with it what is nested in it."""
     def nested(levels):
-        sql = f"select '{'x' * 2000}' from orders"         # one word, so its length is what counts
+        sql = f"select id = '{'x' * 2000}' from orders"    # one word, so its length is what counts
         for _ in range(levels):
             sql = f"select ({sql}) from orders"
         return counted(sql)

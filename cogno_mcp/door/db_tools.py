@@ -374,7 +374,11 @@ _CAST_COSTS: "Mapping[str, int]" = MappingProxyType({"text": 300, "numeric": 200
 #: From how many products on a number may be long: each one of another doubles the digits, and three make some
 #: six hundred out of the eighty that a number with an exponent stands for.
 _PRODUCTS = 4
-#: What each column costs then, for each step that holds it, and each column of the answer besides: that row is
+#: A longer text than this, in bytes, is a long value too, and so is what TO_CHAR writes with a longer format (a
+#: ``J`` is seven characters); and what ROUND or TRUNC write when they are asked for more digits than
+#: ``_MAX_DIGITS``, up to sixteen thousand zeros, or for as many as an expression says.
+_SHORT_TEXT = 100
+#: What each column costs in a statement that may hold a long value: for each step that holds it, and each column of the answer besides: that row is
 #: kept twice, and measured as a text.
 _CELL, _ANSWER_CELL = 150, 700
 #: A number with an exponent, inside a text: ``'1e130000'::numeric::text`` is so many characters, and a
@@ -456,6 +460,7 @@ class _Reader:
         self._type_next = False
         self._item = self._named = ""           # what stood before the last name, and the name
         self._exponent = self._to_numeric = False       # a text holds a long one; and something is cast
+        self._long = False                              # a value of another kind may be long
         self.written_out = 0
 
     def read(self, tokens: "list[tuple[str, str]]") -> str:
@@ -484,6 +489,8 @@ class _Reader:
                     if (after_kind, then) != ("string", ")"):
                         raise QueryRefused("pattern")
                     self._format(after[1:-1])
+                elif text == "," and self._levels[-1].opener in ("round", "trunc"):
+                    self._long |= (after_kind, then) != ("number", ")") or float(after) > _MAX_DIGITS
                 self._sign(text, after)
             else:
                 self._word(text, after_kind, after)
@@ -496,7 +503,7 @@ class _Reader:
         if self._exponent and self._to_numeric:             # SUBSTR may take the number out of the text
             raise QueryRefused("number")
         self._selected(whole := self._levels[0])            # what is in a CASE nobody ended is no statement
-        long = self._to_numeric or self._products >= _PRODUCTS
+        long = self._long or self._to_numeric or self._products >= _PRODUCTS
         whole.built += ((whole.kept + whole.cells) * _CELL + whole.columns * _ANSWER_CELL) * long
         # a column FULL JOIN … USING merges is written as one of each table, wherever it is named
         self.written_out = (whole.built + whole.operand) * (1 + self._full)
@@ -547,6 +554,7 @@ class _Reader:
             raise QueryRefused("text")
         compared = after != "::" and (self._before in _COMPARES or self._before in ("like", "ilike")
                                       or self._levels[-1].kind == "in")
+        self._long |= not compared and len(text.encode()) > _SHORT_TEXT
         number = _NUMBER.fullmatch(text.strip())
         if number is not None and number["digits"].strip("._"):
             power = (number["power"] or "").replace("_", "")
@@ -576,7 +584,7 @@ class _Reader:
             level.condition = False
             level.items += level.kind == "in" or level.clause == "select"
             level.keys += level.sorting
-            if level.kind == "group" and not level.query:
+            if (level.kind == "group" or level.opener == "by") and not level.query:
                 level.row = True
         elif text == "." and self._before != _A_NAME:
             self._item = ""
@@ -627,7 +635,8 @@ class _Reader:
         parent = self._levels[-1]
         if level.row and (after == "::" or not (
                 after in _COMPARES or after in ("in", "not") or level.opener in _COMPARES
-                or parent.kind == "in" and after in (",", ")"))):
+                or parent.kind == "in" and after in (",", ")")
+                or level.kind == "list" and (after in ("", ",", ")") or after in _CLAUSE_ENDS))):
             raise QueryRefused("row")                       # compared, column by column, it is never built
         if level.query and not level.offset and level.opener not in ("exists", "as"):
             # A fence: without it a planner may write what is selected here into every place outside

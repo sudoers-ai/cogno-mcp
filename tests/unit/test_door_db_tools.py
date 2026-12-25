@@ -535,7 +535,10 @@ def test_a_fence_cannot_be_asked_off():
     "select count(o.*) from orders o", "select count(distinct o.*) from orders o",
     "select id from orders order by (id, note)", "select id from orders order by (id, note) desc",
     "select count(*) over (order by (id, note)) from orders", "select sum(id order by (id, note)) from orders",
-    "select count(*) over (partition by (id, note)) from orders", "select id from orders group by id, (id, note)"])
+    "select count(*) over (partition by (id, note)) from orders", "select id from orders group by id, (id, note)",
+    # GROUP BY (a, b) is a list of two, and not once it is used as a value
+    "select 1 from orders group by (id, note)::text", "select 1 from orders group by (id, note) is null",
+    "select 1 from orders group by (id, note)::text, id", "select 1 from orders group by (id), (note, id)::text"])
 def test_a_whole_row_is_not_a_value(sql):
     """A row that holds a row twice doubles at each sub-query, without a cast; and one of a thousand columns is
     a thousand copies of the value they name."""
@@ -553,6 +556,9 @@ def test_a_row_can_be_compared_and_a_table_is_no_value():
                 "select id from orders where (id, note) not in ((1, 'a'), (2, 'b'))",
                 "select id from orders where (id, note) = (1, 'a')", "select id from orders where (id, 1) <= (total, 2)",
                 "select count((id, 1) = (1, id)), count(*) from orders", "select id from orders group by (id, note)",
+                "select id from orders group by (id, note), id", "select id from orders group by (id, note) having id = 1",
+                "select 1 from (select id from orders group by (id, note)) x", "select 1 from orders group by (id, note) = (1, 'a')",
+                "select id from orders group by (id, note) union select 1", "select id from orders group by (id, note) limit 1",
                 "select count(*) from (select distinct id, note from orders) x", "select id from orders order by (id), (note)",
                 "select o.*, b.* from orders o, buyers b", "select distinct o.* from orders o",
                 "select id from orders where id in (1, 2) order by id, note"):
