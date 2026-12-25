@@ -151,8 +151,16 @@ host's.
   numbered per company, valid for a time, capped per hour, claimed once, never run twice — and a store
   in memory; you own the numbers, the words, the database store and the execution. What the agent wrote
   never reaches a log.
+- **`cogno_mcp.door.db_tools`** — a schema and one `SELECT` over your database. The agent's statement is
+  read word by word and written again, so it names only the tables and columns you listed and sees only
+  the rows of the link's company, in a read-only transaction with a ceiling of rows and bytes. The agent is
+  answered when the clock ends, whatever the server is doing. You own the connection, the list, every limit
+  and who may use it — and you provide a login that cannot write, with an empty `search_path` and bounds of its
+  own, a pool, if any, that discards a connection whose statement was abandoned, and a quota for each company:
+  the door does not limit by caller.
 
-Neither the MCP SDK nor a database is needed. See [`docs/DOOR.md`](docs/DOOR.md).
+The MCP SDK is not needed, and neither is a database driver: the database tools use the connection you
+open. See [`docs/DOOR.md`](docs/DOOR.md).
 
 ## The Cogno ecosystem
 
