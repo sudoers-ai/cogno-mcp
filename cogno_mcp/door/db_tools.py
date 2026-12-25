@@ -832,18 +832,18 @@ class _Reader:
         """Is ``word`` a word of NULLS FIRST, NULLS LAST or AT TIME ZONE? In any other place it is a name, and a column
         may have it (``time``), so none of these is in ``_KEYWORDS``. What PostgreSQL would read here as a construction
         that this door does not read is refused, with the sentence that says what to write."""
-        before = self._before
+        before, ended = self._before, self._ended and self._before != "not"     # ``a NOT``: ``a`` still ended
         if word == "natural" and level.clause == "from" and self._ended and after in _JOINS:
             raise QueryRefused("join")
         if word in ("rows", "range", "groups") and level.opener == "over" and (
                 self._ended or before in ("(", "asc", "desc", "first", "last")):
             raise QueryRefused("frame")
         if word == "nulls":
-            return level.ordering and (self._ended or before in ("asc", "desc")) and after in ("first", "last")
+            return level.ordering and (ended or before in ("asc", "desc")) and after in ("first", "last")
         if word in ("first", "last"):
             return before == "nulls"
         if word == "at":
-            return self._ended and not level.naming and (after, self._then) == ("time", "zone")
+            return ended and not level.naming and (after, self._then) == ("time", "zone")
         if word == "zone" and before == "time" and after_kind != "string":
             raise QueryRefused("zone")
         return (before, word) in (("at", "time"), ("time", "zone"))

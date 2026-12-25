@@ -453,7 +453,9 @@ def test_what_postgresql_reads_and_a_person_writes_is_written_as_it_is_read(sql,
      "SELECT pg_catalog.count ( * ) OVER ( PARTITION BY c:rows ORDER BY c:range , c:id ) FROM t:orders"),
     ("select interval '1 day' as day, interval '2 days' d, interval from orders",
      "SELECT interval '1 day' AS c:day , interval '2 days' c:d , c:interval FROM t:orders"),
-], ids=["alone", "nulls", "at", "time", "natural", "as-natural", "rows", "interval"])
+    ("select id not at time zone 'UTC' from orders", "SELECT c:id NOT c:at c:time c:zone 'UTC' FROM t:orders"),
+    ("select id from orders order by id not nulls last", "SELECT c:id FROM t:orders ORDER BY c:id NOT c:nulls c:last"),
+], ids=["alone", "nulls", "at", "time", "natural", "as-natural", "rows", "interval", "not-at", "not-nulls"])
 def test_a_word_of_a_phrase_is_a_name_anywhere_else(sql, sent):
     assert short(asked(sql)) == sent
 
