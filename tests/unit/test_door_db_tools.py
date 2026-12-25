@@ -455,7 +455,12 @@ def test_what_postgresql_reads_and_a_person_writes_is_written_as_it_is_read(sql,
      "SELECT interval '1 day' AS c:day , interval '2 days' c:d , c:interval FROM t:orders"),
     ("select id not at time zone 'UTC' from orders", "SELECT c:id NOT c:at c:time c:zone 'UTC' FROM t:orders"),
     ("select id from orders order by id not nulls last", "SELECT c:id FROM t:orders ORDER BY c:id NOT c:nulls c:last"),
-], ids=["alone", "nulls", "at", "time", "natural", "as-natural", "rows", "interval", "not-at", "not-nulls"])
+    ("select count(*) over (partition by id nulls first) from orders group by id nulls last",
+     "SELECT pg_catalog.count ( * ) OVER ( PARTITION BY c:id c:nulls c:first ) FROM t:orders GROUP BY c:id c:nulls c:last"),
+    ("select 1 from orders at time zone 'UTC'", "SELECT 1 FROM t:orders t:at t:time t:zone 'UTC'"),
+    ("select 1 from (select 1 from orders) between", "SELECT 1 FROM ( SELECT 1 FROM t:orders OFFSET 0 ) t:between"),
+], ids=["alone", "nulls", "at", "time", "natural", "as-natural", "rows", "interval", "not-at", "not-nulls", "nulls-of-a-group",
+        "at-of-a-table", "query"])
 def test_a_word_of_a_phrase_is_a_name_anywhere_else(sql, sent):
     assert short(asked(sql)) == sent
 
@@ -1047,7 +1052,9 @@ REFUSED = {
              "select 1 from orders o join buyers b join buyers c on true", "select 1 from orders o full join buyers b order by 1",
              "select 1 from (select 1 from orders o join buyers b) x", "select id from orders join buyers union select 1 from orders",
              "select 1 from orders cross join buyers on true", "select 1 from orders o join buyers b on true on true",
-             "select 1 from orders cross join buyers using (id)", "with x as (select 1 from orders join buyers) select 1 from x"],
+             "select 1 from orders cross join buyers using (id)", "with x as (select 1 from orders join buyers) select 1 from x",
+             "select 1 from orders join buyers union select 1 from orders cross join buyers on true",
+             "select 1 from orders cross join buyers on true join buyers b"],
     "frame": ["select sum(id) over (order by id rows between unbounded preceding and current row) from orders",
               "select sum(id) over (order by id rows between 1 preceding and 1 following) from orders",
               "select sum(id) over (partition by id range unbounded preceding) from orders",

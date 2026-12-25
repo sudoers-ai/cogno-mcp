@@ -760,8 +760,8 @@ class _Reader:
     def _word(self, text: str, after_kind: str, after: str) -> None:
         level = self._levels[-1]
         plain = self._before not in (".", "as")             # after either, any word is a name
-        if text == "interval" and self._before != "." and (
-                (after_kind in ("string", "number") and self._then in _UNITS) or self._type_next and after in _UNITS):
+        if text == "interval" and (after_kind in ("string", "number") and self._then in _UNITS
+                                   or self._type_next and after in _UNITS):
             raise QueryRefused("interval")
         if self._type_next:
             self._type_next = False
@@ -858,6 +858,10 @@ class _Reader:
             self._conditions += 1
             if self._conditions > _MAX_CONDITIONS or word == self._before == "not":
                 raise QueryRefused("conditions")
+        if word in ("on", "using") and level.clause == "from":      # that of a DISTINCT ON stands in no FROM
+            level.waiting -= 1
+            if level.waiting < 0:
+                raise QueryRefused("join")
         if word in ("in", "between"):
             level.copies += 1
             if level.copies > _MAX_COPIED + (word == "between"):
@@ -894,13 +898,9 @@ class _Reader:
                 self._selected(level)                       # the one before a UNION
         elif word == "from" and not (self._before == "distinct" and self._before_that in ("is", "not")):
             level.clause, level.condition = word, False
-        elif word in ("on", "using") or word in _JOINS:
-            if word in ("on", "using") and level.clause == "from":
-                level.waiting -= 1
-                if level.waiting < 0:
-                    raise QueryRefused("join")
+        elif word == "on" or word in _JOINS:
             level.waiting += word == "join" and self._before != "cross"
-            level.condition = word == "on" or word == "using" and level.condition
+            level.condition = word == "on"
             self._full += word == "full"
             self._joins += word == "join"
             level.joined = level.joined or word == "join"

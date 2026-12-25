@@ -905,7 +905,8 @@ def test_a_pattern_is_a_text_in_quotes(word):
     ("id * 2", 97), ("id / 2", 97), ("id % 2", 99), ("total * total", 97), ("stddev(id)", 19), ("variance(id)", 19),
     ("id + 2", 951), ("- id", 960), ("id - 2", 951), ("id::int", 925), ("cast(id as int)", 876), ("id::text", 244),
     ("id::numeric", 315), ("round(id)", 322), ("sum(id)", 324), ("max(id)", 324), ("count(*)", 323), ("now()", 326),
-    ("note ilike 'a'", 319), ("coalesce(id, 1)", 868), ("greatest(id, 1)", 868), ("least(id, 1)", 892), ("nullif(id, 1)", 884)])
+    ("note ilike 'a'", 319), ("coalesce(id, 1)", 868), ("greatest(id, 1)", 868), ("least(id, 1)", 892), ("nullif(id, 1)", 884),
+    ("date at time zone 'UTC'", 312)])
 def test_the_products_of_a_statement_are_counted_and_so_is_every_value_that_is_made(work, most):
     """Two numbers of many digits: every digit of one by every digit of the other. And what a sign, a cast or a
     call makes is held until the row ends. ``most`` is the last that is let through, and one more is refused."""
