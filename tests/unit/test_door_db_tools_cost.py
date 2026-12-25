@@ -901,20 +901,25 @@ def test_a_pattern_is_a_text_in_quotes(word):
 
 
 @pytest.mark.parametrize("work, most", [
-    ("id * 2", 97), ("id / 2", 97), ("id % 2", 97), ("total * total", 97), ("stddev(id)", 19), ("variance(id)", 19),
-    ("id + 2", 900), ("- id", 900), ("id - 2", 900), ("id::int", 900), ("cast(id as int)", 850), ("id::text", 240),
-    ("id::numeric", 310), ("numeric '1'", 1400), ("round(id)", 310), ("sum(id)", 310), ("max(id)", 310), ("count(*)", 310),
-    ("now()", 310), ("note ilike 'a'", 310), ("coalesce(id, 1)", 800), ("greatest(id, 1)", 800), ("least(id, 1)", 800),
-    ("nullif(id, 1)", 800), ("id", 1400)])
+    ("id * 2", 97), ("id / 2", 97), ("id % 2", 99), ("total * total", 97), ("stddev(id)", 19), ("variance(id)", 19),
+    ("id + 2", 951), ("- id", 960), ("id - 2", 951), ("id::int", 925), ("cast(id as int)", 876), ("id::text", 244),
+    ("id::numeric", 315), ("round(id)", 322), ("sum(id)", 324), ("max(id)", 324), ("count(*)", 323), ("now()", 326),
+    ("note ilike 'a'", 319), ("coalesce(id, 1)", 868), ("greatest(id, 1)", 868), ("least(id, 1)", 892), ("nullif(id, 1)", 884)])
 def test_the_products_of_a_statement_are_counted_and_so_is_every_value_that_is_made(work, most):
     """Two numbers of many digits: every digit of one by every digit of the other. And what a sign, a cast or a
-    call makes is held until the row ends."""
+    call makes is held until the row ends. ``most`` is the last that is let through, and one more is refused."""
     bounds = {**vars(WIDE), "max_statement_chars": 100_000}
 
     def statement(times):
         return "select id from orders having " + " = ".join([work] * times)
-    assert asked(statement(most), **bounds)
-    assert most == 1400 or refusal(statement(most * 6 // 5 + 1), **bounds) == "too_many"
+    assert asked(statement(most), **bounds) and refusal(statement(most + 1), **bounds) == "too_many"
+    if most < 100:                                          # as many columns of an answer are refused no later
+        assert refusal(f"select {', '.join([work] * (most + 4))} from orders", **vars(WIDE)) == "too_many"
+
+
+@pytest.mark.parametrize("plain", ["id", "numeric '1'"])
+def test_what_makes_no_value_is_as_long_as_it_is_written(plain):
+    assert asked("select id from orders having " + " = ".join([plain] * 1400), **{**vars(WIDE), "max_statement_chars": 100_000})
 
 
 def test_a_product_is_counted_each_time_it_is_copied_and_a_star_is_no_product():
