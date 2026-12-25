@@ -517,7 +517,7 @@ def test_what_a_case_compares_is_copied_into_each_when():
 
 def test_a_number_with_an_exponent_is_as_long_as_what_it_stands_for():
     """Eight characters stand for more than a hundred thousand digits."""
-    for text in ("'1e131000'", "'1E+131000'", "'.5e-1_6000'", "'x1e131000'"):
+    for text in ("'1e131000'", "'1E+131000'", "'.5e-1_6000'", "'x1e131000'", "'10e100'", "'1e0100'"):
         copied = f"select ({text}::numeric + 1, 1) in ({{}}) from orders"
         assert counted(copied.format(pairs(15)))[1] is None, text
         assert counted(copied.format(pairs(40)))[1] == "too_many", text
