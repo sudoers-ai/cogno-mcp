@@ -40,7 +40,10 @@
   each limit has a ceiling; a name that looks like a secret's, in English, Portuguese or Spanish, cannot be
   listed. A failure reaches the agent and the log (`agent_database_failed`) as a closed code and the
   exception's class. `docs/DOOR.md` says what the host's code and the database login have to be before a
-  second company uses it.
+  second company uses it. Measured on a PostgreSQL 16 with a timeout of 3 seconds: 38 of 40 runs of the heaviest accepted
+  statements stayed under 128 megabytes, and a hashed `IN (SELECT …)` and a list of ordered sums reached some 800, which
+  grow with the timeout and are not bounded by the estimate for one row. Known gap: a cast to `timestamp with time zone`
+  is accepted and then refused by PostgreSQL (`syntax`); `timestamptz` is read.
 
 ## 0.1.3 — 2026-11-11
 

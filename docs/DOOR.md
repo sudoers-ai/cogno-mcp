@@ -196,18 +196,21 @@ you, and it notices only a superuser, a `search_path` that is not empty and a co
 What a statement can cost is bounded by the library **for one statement**. Everything else is yours, and each of
 these is a condition for the door to be open, not advice:
 
-1. The door **does not limit by caller**: you MUST bound how many statements of one company run at once and how
-   many it sends in a minute.
+1. The door **does not limit by caller**: you MUST bound how many statements of one link and of one company run at
+   once, and how many each sends in a minute.
 2. A statement that was abandoned **goes on in the server** until the server looks at its clock, while its place in
    the door is given to the next one: you MUST count it as running until its connection has ended.
 3. The login of the door MUST have only `SELECT`, and only on the listed tables.
-4. The login MUST have a `CONNECTION LIMIT`, a small `work_mem`, a `temp_file_limit` and `jit = off`.
+4. The login MUST have a `CONNECTION LIMIT`, a small `work_mem`, a `hash_mem_multiplier` of 1 where there is one, a
+   `temp_file_limit` and `jit = off`.
 5. Each process of the server MUST have a bound on its memory, set by the operating system.
 
 What the count lets through holds **130 megabytes at most for one row**. This is an **estimate**, by the longest number
 PostgreSQL has and by how many copies of a value its executor keeps, and not a measure of your server: over random
 statements the heaviest one that was let through came to some 110. It is for tables whose values have some two kilobytes at
-most, and it is for ONE ROW: what a server keeps of all the rows is bounded by the settings of the login (below).
+most, and it is for ONE ROW. An aggregate or a hash holds something of many rows at once, and two statements that were
+let through took some 800 megabytes when they were measured (below): what a server keeps of all the rows is bounded by
+the timeout, by the settings of the login and by the operating system, and not by this number.
 Multiply it by the `CONNECTION LIMIT`, and not by `max_concurrent`, to know what the door may take from the server.
 
 **Your code, in front of the package**
@@ -219,9 +222,9 @@ Multiply it by the `CONNECTION LIMIT`, and not by `max_concurrent`, to know what
 - **A new connection for each statement, with `autocommit` off, that ends when it is closed.** `close()` is called
   after every statement, and on one that was abandoned with its statement still running: a pool must **discard**
   that one and not lend it again, and roll back and reset what was set on the others.
-- **A quota for each company** (1 and 2 above). The places of `max_concurrent` are common to all, so a company that
-  keeps them busy makes the others wait, each on its own clock. Count statements at once, statements in a minute and
-  seconds by company before the package is asked.
+- **A quota for each link and each company** (1 and 2 above). The places of `max_concurrent` are common to all, so a
+  company that keeps them busy makes the others wait, each on its own clock. Count statements at once, statements in a
+  minute and seconds, by link and by company, before the package is asked.
 - **A driver that logs nothing.** The library writes a code and a class; what a driver logs under its own name
   quotes the statement and the values it met, and you configure it.
 
@@ -257,6 +260,25 @@ Multiply it by the `CONNECTION LIMIT`, and not by `max_concurrent`, to know what
   `(a in (select …)) is null` and in `not in (select …)` the rows of the query are kept in a hash, chosen by how many a
   planner expects, and it grows in memory with those that come, without going to disk, until the statement ends or its
   clock does. So a short `timeout_ms` and the bound of the operating system are what hold it.
+- **What was measured, and what it says of the timeout.** Twenty statements that the door accepts, one that does nothing
+  and the heaviest of each kind that were found, were run through it on a PostgreSQL 16 with a `timeout_ms` of 3,000,
+  each over a company with 3,000 rows, some of them with values of 2 kilobytes, and over a company with one. The number is
+  the peak of resident memory of the server's process that ran the statement, and the one that does nothing takes 18
+  megabytes. **38 of the 40 runs stayed under 128 megabytes, and two did not**, both over the 3,000 rows:
+
+  | what was accepted | peak | how it ended |
+  | --- | --- | --- |
+  | an `IN (SELECT …)` kept in a hash, over values the query builds: `(id in (select a.id * 10000 + b.id from …)) is null` | about 830 MB | answered, at the end of its 3 seconds |
+  | many sums over values the query builds, each in an order of its own: `sum(x order by x + 1), sum(x order by x + 2), …` | about 800 MB | cut by the timeout |
+
+  Those two grow with **time**, by some 270 megabytes for each second on that machine, so what bounds them is the
+  timeout and not the estimate for one row. At that rate a timeout of 10 seconds lets them take about three times as
+  much; only 3 seconds were measured. Eleven of the other runs were ended by the clock or by a full disk, so their peak is
+  what they had taken by then. So:
+  - keep `timeout_ms` short, a few seconds: its ceiling of 600,000 is what the library accepts and not what it advises;
+  - cap the memory of each process of the database, or of its container;
+  - set `work_mem`, `hash_mem_multiplier` and `temp_file_limit` on the login of the door;
+  - limit how many calls of one link and of one company run at once, for each may take that peak.
 - **`jit = off`.** To compile a long expression may take longer than to run it, and the clock waits meanwhile.
 - **A ceiling on the memory of each of the server's processes, from the operating system.** The settings above bound
   sorts and files; none of them bounds the size of a value or of a row. Leave room above the 130 megabytes and above
@@ -301,6 +323,10 @@ person would write: a dozen levels and a few hundred terms.
 
 Some bounds are the library's and not a limit of yours: 40 digits and an exponent of 40 in a number, 2,000
 characters in a text, 16 joins and 1,000 of `AND`, `OR` and `NOT` in a statement, two `EXISTS` one inside another.
+
+**A known gap**: a cast to `timestamp with time zone`, written in those words (`placed::timestamp with time zone`), is
+accepted by the door and refused by PostgreSQL. The agent gets the code of a failure of the database (`syntax`) with the
+class of its error, and not a refusal that says what to write. `timestamptz` is the same type and is read.
 
 ### The codes
 
