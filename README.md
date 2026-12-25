@@ -155,8 +155,9 @@ host's.
   read word by word and written again, so it names only the tables and columns you listed and sees only
   the rows of the link's company, in a read-only transaction with a ceiling of rows and bytes. The agent is
   answered when the clock ends, whatever the server is doing. You own the connection, the list, every limit
-  and who may use it — and you provide a login that cannot write, with an empty `search_path`, and a pool,
-  if any, that discards a connection whose statement was abandoned.
+  and who may use it — and you provide a login that cannot write, with an empty `search_path` and bounds of its
+  own, a pool, if any, that discards a connection whose statement was abandoned, and a quota for each company:
+  the door does not limit by caller.
 
 The MCP SDK is not needed, and neither is a database driver: the database tools use the connection you
 open. See [`docs/DOOR.md`](docs/DOOR.md).

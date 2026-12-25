@@ -20,9 +20,12 @@ receives is this module's text.
   in any schema or belongs to a superuser runs nothing.
 * **It is bounded.** Time, rows, bytes, how long, how large and how nested a statement is and how many
   run at once are :class:`QueryLimits`, and none has a default. Rows and bytes are cut IN the
-  database, no text or expression the agent can write doubles at each step, and what a server copies
-  before it looks at a clock (the left side of an ``IN``, a sub-query, the columns of a ``*``) is counted
-  here, before the statement is sent.
+  database, and no text or expression the agent can write doubles at each step.
+* **It makes no long value.** A few characters can stand for a hundred thousand digits, and a server copies
+  a value whole each time it is used, with no clock looked at. So a number of more than forty digits, a text
+  of more than two thousand characters and a row as a text are refused where they are read; and what a server
+  copies or holds of the rest (the left side of an ``IN``, a sub-query, the columns of a ``*``, what each sign,
+  cast and call makes) is counted, before the statement is sent.
 * **The caller is answered on the clock.** When it ends, or when the call is cancelled, the answer
   does not wait for the driver or for the server: the statement is abandoned, its place is given to
   the next one, and its connection is closed.
@@ -30,6 +33,18 @@ receives is this module's text.
   the log, the same two. No task of ours ends holding an exception that a loop could write down.
 
 The connection is the host's (``connect(scope)``): no address of a database enters this module.
+
+What the HOST MUST do, for nothing here can (``docs/DOOR.md`` says how):
+
+* it MUST bound how many statements of ONE company run at once, and how many it sends in a minute. The door
+  does not limit by caller: ``max_concurrent`` is common to all;
+* it MUST count a statement that was abandoned as one that still runs. The place is given to the next one at
+  once, and the server goes on until it looks at its clock;
+* the LOGIN the door connects with MUST have ``SELECT`` on the listed tables and nothing else, a ``CONNECTION
+  LIMIT``, a small ``work_mem``, a ``temp_file_limit`` and ``jit = off``;
+* each process of the server MUST have a bound on its memory, from the operating system. The heaviest
+  statement that is let through holds some hundred megabytes for one row, by our estimate, and 130 at most;
+  it holds more if a listed table keeps values that are long themselves.
 """
 
 from __future__ import annotations

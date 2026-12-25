@@ -24,7 +24,11 @@
   statement is sent, and one that would be too long with its copies written out is refused. `EXISTS` is nested
   twice at most, because a planner plans each one twice. Nothing that
   goes over one long value for each character of another is let through: `btrim` takes one argument, a
-  pattern of `LIKE` is written in quotes, products and deviations are counted. It runs in a
+  pattern of `LIKE` is written in quotes, products and deviations are counted. No long value is made: a number
+  has at most 40 digits and an exponent of at most 40, in quotes too, a text at most 2,000 characters, the format
+  of `to_char` is written in quotes, and a row is compared and never cast, counted or sorted by. One that a table
+  holds is counted each time a sign, a cast, a call or a column uses it. A statement has at most 16 joins and 1,000
+  of `AND`, `OR` and `NOT`, and `NOT` does not follow `NOT`. It runs in a
   read-only transaction whose mode, timeout, `search_path` (which must be empty) and login are asked before
   it. The agent is answered when the clock ends and a cancelled caller is let go at once, whatever the driver
   does; the connection is then closed over it. `QueryLimits`, the scope and the list have no default, and

@@ -191,6 +191,22 @@ With one company, a mistake shows that company its own rows. With two, it shows 
 one can use up what both wait for. The library keeps its side of each point below; it cannot do any of them for
 you, and it notices only a superuser, a `search_path` that is not empty and a connection that commits by itself.
 
+What a statement can cost is bounded by the library **for one statement**. Everything else is yours, and each of
+these is a condition for the door to be open, not advice:
+
+1. The door **does not limit by caller**: you MUST bound how many statements of one company run at once and how
+   many it sends in a minute.
+2. A statement that was abandoned **goes on in the server** until the server looks at its clock, while its place in
+   the door is given to the next one: you MUST count it as running until its connection has ended.
+3. The login of the door MUST have only `SELECT`, and only on the listed tables.
+4. The login MUST have a `CONNECTION LIMIT`, a small `work_mem`, a `temp_file_limit` and `jit = off`.
+5. Each process of the server MUST have a bound on its memory, set by the operating system.
+
+The heaviest statement that is let through holds **some 100 megabytes** in the server for one row, and the count
+allows 130 at most. This is an estimate, by the longest number PostgreSQL has and what its executor keeps of it, and
+not a measure of your server; and it is for tables whose values are of an ordinary size. Multiply it by the
+`CONNECTION LIMIT`, and not by `max_concurrent`, to know what the door may take from the server.
+
 **Your code, in front of the package**
 
 - **The company comes from the link and from nowhere else.** `DoorCall.tenant_id` is what the link's own record
@@ -200,9 +216,9 @@ you, and it notices only a superuser, a `search_path` that is not empty and a co
 - **A new connection for each statement, with `autocommit` off, that ends when it is closed.** `close()` is called
   after every statement, and on one that was abandoned with its statement still running: a pool must **discard**
   that one and not lend it again, and roll back and reset what was set on the others.
-- **A quota for each company.** The places of `max_concurrent` are common to all, so a company that keeps them
-  busy makes the others wait, each on its own clock. Count statements and seconds by company before the package
-  is asked.
+- **A quota for each company** (1 and 2 above). The places of `max_concurrent` are common to all, so a company that
+  keeps them busy makes the others wait, each on its own clock. Count statements at once, statements in a minute and
+  seconds by company before the package is asked.
 - **A driver that logs nothing.** The library writes a code and a class; what a driver logs under its own name
   quotes the statement and the values it met, and you configure it.
 
@@ -219,11 +235,13 @@ you, and it notices only a superuser, a `search_path` that is not empty and a co
 - **A `CONNECTION LIMIT` a little above `max_concurrent`.** A server looks at `statement_timeout` between steps and
   not inside one function call, so an abandoned statement may hold its connection for a while after its place was
   given away.
-- **A `temp_file_limit` and little `work_mem`.** Each sort and each hash of a statement may use `work_mem` whole;
-  what does not fit goes to disk until `temp_file_limit` stops it.
+- **A `temp_file_limit` and little `work_mem`.** Each sort and each hash of a statement may use `work_mem` whole, and
+  a statement may have hundreds (`count(distinct …)` sorts by itself); what does not fit goes to disk until
+  `temp_file_limit` stops it.
 - **`jit = off`.** To compile a long expression may take longer than to run it, and the clock waits meanwhile.
-- **A ceiling on the memory of the server's processes, from the operating system.** The settings above bound sorts
-  and files; none of them bounds the size of a value or of a row.
+- **A ceiling on the memory of each of the server's processes, from the operating system.** The settings above bound
+  sorts and files; none of them bounds the size of a value or of a row. Leave room above the 130 megabytes and above
+  the longest value you list.
 
 ### What you decide
 
@@ -257,10 +275,13 @@ you, and it notices only a superuser, a `search_path` that is not empty and a co
 | `max_terms` | 10,000 | names, values, calls, `SELECT`s and `*` in one statement, all together |
 
 The limits multiply. One row can have 1,664 columns, whatever `max_terms` says, because a few `*` one inside
-another double them; and each can be as wide as the widest value of a listed table, or `max_bytes` characters
-for a value a cast made. That is what one row can weigh in the server. So list no very long column that is
-not needed, keep `max_bytes` small, and keep the last two limits near what a person would write: a dozen
-levels and a few hundred terms.
+another double them; and each can be as wide as the widest value of a listed table. What the statement itself
+makes is counted (above); how long the values of your tables are is not, for the library does not know it. So
+list no very long column that is not needed, keep `max_bytes` small, and keep the last two limits near what a
+person would write: a dozen levels and a few hundred terms.
+
+Some bounds are the library's and not a limit of yours: 40 digits and an exponent of 40 in a number, 2,000
+characters in a text, 16 joins and 1,000 of `AND`, `OR` and `NOT` in a statement, two `EXISTS` one inside another.
 
 ### The codes
 
