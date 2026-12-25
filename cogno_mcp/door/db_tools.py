@@ -617,10 +617,10 @@ class _Reader:
             kind = "in"
         else:
             kind = "group"
-        # …of a GROUP BY or of a DISTINCT ON
+        # the first of a GROUP BY (a, b) was counted with its BY, and that of a DISTINCT ON was not
         sorting = kind == "list" and (opener == "by" or (opener, self._before_that) == ("on", "distinct"))
         self._levels.append(_Level(kind, opener, clause, query=kind == "query", cast=opener == "cast",
-                                   sorting=sorting, keys=sorting,
+                                   sorting=sorting, keys=sorting and opener == "on",
                                    # two at once may be a query made of queries
                                    depth=level.depth + (after in ("select", "with", "(")) + (opener == "not")))
 

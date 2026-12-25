@@ -530,6 +530,7 @@ def test_a_fence_cannot_be_asked_off():
     "select cast((id, 1) as text) from orders", "select cast((id, 1)::text as text) from orders",
     "select note in ((id, note)::text) from orders", "select note = (id, note)::text from orders",
     "select id from orders where (id, note)::text = note",
+    "select true in ((id, note) is null) from orders", "select true in ((id, note)) from orders where (id, note) is null",
     # and given to a call, or sorted by, it is built
     "select count((id, 1)) from orders", "select count(distinct (id, note)) from orders",
     "select count(o.*) from orders o", "select count(distinct o.*) from orders o",

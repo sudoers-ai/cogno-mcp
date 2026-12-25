@@ -688,7 +688,7 @@ def test_a_join_that_is_a_name_or_a_text_is_none():
     assert asked("select " + ", ".join(["o.join", "'a join b'", "id as join"] * 17) + " from orders o", **vars(WIDE))
 
 
-@pytest.mark.parametrize("sign, times", [("left join", 1), ("right outer join", 1), ("join", 0), ("inner join", 0)])
+@pytest.mark.parametrize("sign, times", [("left join", 1), ("right outer join", 1), ("full join", 1), ("join", 0), ("inner join", 0)])
 def test_the_condition_of_a_join_is_counted_once_more_for_each_outer_join(sign, times):
     """A planner that may change their order keeps a copy of each condition for the others."""
     def long(joins, form):
@@ -700,8 +700,9 @@ def test_the_condition_of_a_join_is_counted_once_more_for_each_outer_join(sign, 
         return "select 1 from orders o" + "".join(f" {sign} buyers b{at} on {on}" for at in range(joins))
     one = len(",77777") + len("b0.idin(")                   # one item more: the left side is written once more
     for joins in (1, 4, 16):
-        assert long(joins, flat) == one * joins * (1 + times * joins)
-        assert long(joins, lambda joins, on: nested_joins(joins, on, sign)) == one * joins * (1 + times * joins)
+        merged = joins if sign == "full join" else 0        # all of a statement, once more for each
+        for form in (flat, lambda joins, on: nested_joins(joins, on, sign)):
+            assert long(joins, form) == one * joins * (1 + times * joins) * (1 + merged)
 
 
 def test_a_long_condition_in_many_outer_joins_is_refused():
@@ -868,6 +869,10 @@ def squares(times):
     return f"with w0 as (select total x from orders), {', '.join(steps)} "
 
 
+def variances(times):
+    return squares(times).replace("x * x x", "variance(x) x")
+
+
 @pytest.mark.parametrize("sign", ["- ", "+ ", "- + "])
 def test_a_chain_of_signs_over_a_long_number_is_counted_in_each_copy(sign):
     """Two characters make a copy of a number of a hundred thousand digits, and a list copies the chain."""
@@ -887,7 +892,8 @@ def self_long(work):
     return len(work.replace(" ", "")) - 2
 
 
-@pytest.mark.parametrize("long, short", [(FROM_A_TEXT, NO_NUMBER), (squares(4), squares(3))], ids=["cast", "products"])
+@pytest.mark.parametrize("long, short", [(FROM_A_TEXT, NO_NUMBER), (squares(4), squares(3)), (variances(4), variances(3))],
+                         ids=["cast", "products", "variances"])
 def test_each_column_that_can_hold_a_long_number_is_counted(long, short):
     """Two characters and a comma: one more copy in the row, and one more in each step that carries it."""
     bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
@@ -935,7 +941,10 @@ def test_what_each_column_of_a_long_number_costs():
         return counted(FROM_A_TEXT + rest)[0]
     assert cost("select x, x from w") - cost("select x from w") == len(",x") + 1 + 150 + 700
     assert cost("select x from w order by x, x") - cost("select x from w order by x") == len(",x") + 150
-    assert cost("select x from w order by x") - cost("select x from w") == len("orderbyx") + 150
+    for sort in ("order by x", "group by x", "group by (x)"):
+        assert cost(f"select x from w {sort}") - cost("select x from w") == len(sort.replace(" ", "")) + 150, sort
+    assert cost("select distinct on (x) x from w") - cost("select x from w") == len("distincton(x)") + 150
+    assert cost("select distinct on (x, x) x from w") - cost("select distinct on (x) x from w") == len(",x") + 150
     assert cost("select x from w a, w b") - cost("select x from w a") == len(",wb") + 3 * 2 - 2 + 150 * (3 * 2 - 2)
     assert cost("select x from w, now() n") - cost("select x from w") == len(",now()n") + 300 + 3 * 2 - 2 + 150 * (3 * 2 - 2)
     assert cost("select x from w, buyers b") - cost("select x from w") == len(",buyersb") + 4 * 2 - 2 + 150 * (2 * 2 - 2)
