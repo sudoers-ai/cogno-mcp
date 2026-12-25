@@ -14,6 +14,18 @@
   no default, and leaving one out is an error at construction. `request_state` asks for that last one
   too, so what a reader is told and what `begin` does are one rule. The text cleaner, the host's own item
   codes and every word a person types or reads are the host's; the module holds no logger.
+- feat(door): `door.db_tools` — `DatabaseTools`, a package with `db_schema` and `db_query`: one `SELECT`
+  written by an outside agent, over the tables and columns the host lists (`ReadableTable`) and the rows
+  of the link's company. The statement is read word by word and written again: every name goes under a
+  prefix that only the listed tables answer to, each table is set apart to the company first, and words,
+  functions and types are closed lists. A cast to text is cut to the bytes of the answer, sub-queries are
+  fenced and a whole row is no value, so no text, row or plan doubles at each level. It runs in a
+  read-only transaction whose mode, timeout, `search_path` (which must be empty) and login are asked before
+  it. The agent is answered when the clock ends and a cancelled caller is let go at once, whatever the driver
+  does; the connection is then closed over it. `QueryLimits`, the scope and the list have no default, and
+  each limit has a ceiling; a name that looks like a secret's, in English, Portuguese or Spanish, cannot be
+  listed. A failure reaches the agent and the log (`agent_database_failed`) as a closed code and the
+  exception's class.
 
 ## 0.1.3 — 2026-11-11
 

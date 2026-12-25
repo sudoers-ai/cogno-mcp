@@ -9,6 +9,7 @@ its wiring.
 | --- | --- |
 | the seam by which a set of tools enters the door (`cogno_mcp.door.packages`) | the endpoint, the link and its secret, who may hold one, the trail |
 | the life of what the agent asked to do: the rules, the store's contract, a store in memory (`cogno_mcp.door.requests`) | the database store, the words that approve, every sentence a person reads, running what was approved |
+| a schema and one SELECT over your database, for one company (`cogno_mcp.door.db_tools`) | the connection and its login, which tables and columns are listed, every limit, who may use it |
 
 ## Packages — how a set of tools enters
 
@@ -137,3 +138,102 @@ Implement `AgentRequestStore` with the pure functions the in-memory store uses (
 status = …`, whose row lock picks the winner; `propose` and `approve` also **count** the company's rows
 before writing, so they need a lock per company. `tests/unit/door_requests_contract_test.py` is the
 contract, written to run over any store: subclass it, supply a `store` built with its `RULES`.
+
+## Database tools — one SELECT, over one company
+
+`DatabaseTools` is a package with two tools: `db_schema`, which answers from the list you wrote, and
+`db_query`, which runs one `SELECT` the outside agent wrote. PostgreSQL 12 or later, through a
+connection you open; the library imports no driver.
+
+```python
+from cogno_mcp.door import DatabaseTools, QueryLimits, ReadableTable
+
+async def connect(company: str):                         # one connection per statement; it is CLOSED after
+    return await psycopg.AsyncConnection.connect(MY_READER_ADDRESS)
+
+tools = DatabaseTools(
+    connect=connect,
+    tables=[ReadableTable("orders", {"id": "integer", "total": "numeric", "placed": "date"},
+                          scope_column="company_id")],
+    limits=QueryLimits(timeout_ms=..., max_rows=..., max_bytes=..., max_cell_chars=...,
+                       max_statement_chars=..., max_concurrent=..., max_nesting=..., max_terms=...),
+    enabled=lambda call: call.role == "MANAGER")         # asked on every message; only True opens it
+```
+
+What the agent wrote is never sent. It is read word by word and written again, and that text is what
+the database receives:
+
+| | how it holds |
+| --- | --- |
+| **only what is listed** | every name the agent writes is sent quoted and under a prefix of the library's. The listed tables are declared under that prefix at the head of the statement; a schema, a catalog or any other table has no way to be written. A word PostgreSQL would also take for a name (`filter`, `between`, `left`, …) is sent as that word only where its own construction puts it, and as a name under the prefix anywhere else. `*` is the listed columns. |
+| **only one company** | each table is declared `WHERE scope_column = <the link's company>`, as a parameter, and `MATERIALIZED`: that company's rows are set apart before any condition of the agent's is evaluated. No scope, or an empty one, is an error; a statement that reads no listed table is refused. |
+| **only reading** | the first word is `SELECT` or `WITH`, and the words, functions, types and signs accepted are closed lists: no second statement, comment, quoted name, `COPY`, `SET`, `LISTEN`, `EXPLAIN`, locking or transaction word, and no function that is not in the tool's description. Behind that, the transaction is `READ ONLY`. |
+| **bounded** | a clock over the whole call and the same number as the database's `statement_timeout`; rows and bytes cut in the database; how long, how nested and how large a statement is; how many run at once. |
+| **no text, row or plan doubles** | a cast to `text` is sent as `varchar(max_bytes)`; a row of values is refused as a value (it can be compared, counted or cast to `text`), and so is a table's whole row (`count(o.*)` apart); every sub-query is fenced (`MATERIALIZED`, or `OFFSET 0`), so its expressions are not written into each place that uses them; `BETWEEN` and `IN` stand at most two deep one on the left side of another. A product of numbers still adds up their digits, as far as PostgreSQL lets a `numeric` grow; `max_terms` counts each `*`. |
+| **answered on the clock** | when the clock ends the agent is told `timeout`, and when the call is cancelled the caller is let go, without waiting for the driver or the server. The place of the statement goes to the next one at once. The driver is told to stop; if it does not obey, it is told again a second later, and a second after that its connection is closed over it. |
+| **no words of the database** | the agent gets a closed code with a fixed sentence, and the class of the exception; the log gets the code and the class. No task of the library's ends holding an exception, so a loop has none to write down. |
+
+Before the agent's statement, the session is **asked** what it is, and one that is not all of this runs
+nothing (`session`): in the transaction the library prepared, read-only, with the timeout of the limits, with
+an **empty** `search_path`, and of a login that is no superuser. A connection that commits by itself ignores
+the preparation without an error; it is found by a mark that only a transaction holds, so a login whose own
+settings already look right does not pass for one.
+
+### What the host has to provide
+
+The library cannot do these, and it does not check them all:
+
+- **A login that cannot write**: `SELECT` on the listed tables and nothing else, no superuser. The
+  read-only transaction is a second lock, not a reason to give the login more.
+- **An empty `search_path`** for that login (`ALTER ROLE … SET search_path = ''`). The library sets it in
+  every transaction and refuses a session where it did not hold.
+- **A connection that ends when it is closed.** `close()` is called after every statement, and on one that
+  was abandoned with its statement still running: a pool must **discard** that connection and not lend it
+  again. If a pool takes back the others, it has to roll back and reset what was set.
+- **Limits on the login for what a clock does not stop.** A server looks at `statement_timeout` between
+  steps and not inside one function call, and it may go on for a while after the agent was answered: set a
+  `CONNECTION LIMIT`, a `temp_file_limit` and little `work_mem`.
+- **The log of the driver.** The library writes a code and a class; what a driver logs under its own name is
+  configured by you.
+
+### What you decide
+
+- **There is no default** for a limit, a table, a scope column, the connection or `enabled`: leaving one
+  out is an error when the tools are built. Each limit also has a ceiling of its own (the table below), and
+  a number above it is a `ValueError`.
+- **A column that keeps a secret is not listed.** A table or a column whose name looks like a password, a
+  token, a key, a session, a hash or the like is a `ValueError`; the words are English, Portuguese and
+  Spanish, and are found inside a longer one (`dbpass`, `privatekey`). `not_secret={"token_count"}` lets one
+  name through: write it only after reading what the column holds. The rule reads **names** and knows only
+  the words it was given: a JSON column or a log is readable whole, whatever is in it, so list a view that
+  takes out what may be read.
+- **A table with no company column cannot be listed**; give it a view that has one. A name that is a word
+  of the statement (`order`, `group`, `left`) or is not plain lower case also needs a view.
+- **`db_query` answers callers on this machine.** `local_only=False` answers every holder of the link.
+- **`connect` receives the company**, so a policy per row can be set on the connection too.
+- **Keep the statement in your trail, not in your log.** It is the agent's text; `PackageAnswer.detail`
+  holds the tables that were read, or the code. `extra_args` adds an argument of your own to both tools.
+
+### The limits
+
+| limit | at most | what it bounds |
+| --- | --- | --- |
+| `timeout_ms` | 600,000 | the whole call: the wait for a place, the connection, the statement |
+| `max_rows` | 100,000 | rows of the answer |
+| `max_bytes` | 10,485,760 | the answer in UTF-8, and the characters of a value cast to `text` |
+| `max_cell_chars` | 1,000,000 | one value in the answer; a longer one is cut and says so |
+| `max_statement_chars` | 100,000 | what the agent wrote |
+| `max_concurrent` | 100 | statements at once; one that was abandoned no longer counts |
+| `max_nesting` | 100 | parentheses open at once: sub-queries, calls and casts alike |
+| `max_terms` | 10,000 | names, `SELECT`s and `*` in one statement, all together |
+
+The limits multiply. One row can weigh, in the server, `max_terms` times the widest value of a listed table
+(or `max_bytes` characters, for a value a cast made), so keep the last two near what a person would write: a
+dozen levels and a few hundred terms.
+
+### The codes
+
+Refused before the database is reached: `statement`, `too_long`, `characters`, `word`, `function`, `type`,
+`parentheses`, `nested`, `too_many`, `row`, `no_table`, `unknown_table`, `unknown_tool`, `local_only`. After:
+`timeout`, `unavailable`, `session`, `syntax`, `unknown_name`, `ambiguous_name`, `grouping`, `types`,
+`division_by_zero`, `not_allowed`, `too_large`, `failed`. `ANSWERS` holds the sentence of each.
