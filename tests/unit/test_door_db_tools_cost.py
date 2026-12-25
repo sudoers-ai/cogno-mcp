@@ -38,6 +38,7 @@ class Piece(NamedTuple):
     size: int                   #: with every copy written out
     made: int                   #: …and with what the planner writes again of each query
     held: int = 0               #: the BYTES of the values it makes for one row, held until the row ends
+    cells: int = 0              #: how many copies of a value of a table its queries keep of one row
 
 
 class Query(NamedTuple):
@@ -47,6 +48,7 @@ class Query(NamedTuple):
     size: int
     made: int
     held: int
+    cells: int
     columns: int
 
 
@@ -60,13 +62,23 @@ A_CHARACTER, MOST_BYTES = 133, 1_300
 #: What each call holds. A sum keeps four bytes for four digits, once for each sign, and then there is its result.
 CALLS = {"coalesce": 0, "greatest": 0, "nullif": 0, "round": NUMBER, "abs": NUMBER, "max": TEXT, "lower": TEXT,
          "sum": 5 * NUMBER, "count": 0}
-#: A row of the answer is kept twice; and written as a text, in a buffer that doubles, that is copied once.
-ANSWER = 5 * TEXT
+#: A row of the answer is kept by each step of ours (the rows, their sizes, their order), and is written as a text
+#: twice, each time in a buffer that doubles: once to be measured, and once to be sent.
+ANSWER = 10 * TEXT
+#: What a table holds: a value of an ordinary size, in bytes. The bound is for these, and for no longer ones…
+CELL = 2_048
+#: …and how many copies there are of one, in a row: in each table and each side of a join; in each window, which stores
+#: the row and keeps those it goes over; and in the answer.
+A_STEP, A_WINDOW, AN_ANSWER = 2, 6, 16
+#: What the door counts for each of the first two, at the least.
+A_COPY = 4
+#: What the door says it lets through, for ONE row, in bytes: an estimate, by the numbers above.
+BOUND = db_tools._MAX_WRITTEN_OUT * MOST_BYTES
 
 
-def bytes_of(made, held, long, products):
+def bytes_of(made, held, long, products, cells=0):
     """All that a server keeps for a statement. Each product of another doubles the digits."""
-    return made * A_CHARACTER + (held if long else held * min(WRITTEN * 2 ** products, TEXT) // TEXT)
+    return made * A_CHARACTER + cells * CELL + (held if long else held * min(WRITTEN * 2 ** products, TEXT) // TEXT)
 
 
 def value(text, size=None, held=0):
@@ -75,7 +87,7 @@ def value(text, size=None, held=0):
 
 def inside(text, *parts, binds=VALUE, left=VALUE, shut=True, held=0):
     return Piece(text, binds, left, shut, sum(each.size for each in parts), sum(each.made for each in parts),
-                 held + sum(each.held for each in parts))
+                 held + sum(each.held for each in parts), sum(each.cells for each in parts))
 
 
 def on_the_left(piece, binds):
@@ -92,7 +104,8 @@ def in_parentheses(piece):
 
 
 def times(piece, copies):
-    return piece._replace(size=piece.size * copies, made=piece.made * copies, held=piece.held * copies)
+    return piece._replace(size=piece.size * copies, made=piece.made * copies, held=piece.held * copies,
+                          cells=piece.cells * copies)
 
 
 class Writer:
@@ -215,12 +228,12 @@ class Writer:
         return inside(f"{operand.text}::{to}", operand, binds=CAST, left=min(CAST, operand.left), held=held)
 
     def query(self, room, levels):
-        text, size, made, held, _ = self.select(room, levels)
-        return Piece(f"({text})", VALUE, VALUE, True, size, made + size, held)      # it is copied to be planned
+        text, size, made, held, cells, _ = self.select(room, levels)
+        return Piece(f"({text})", VALUE, VALUE, True, size, made + size, held, cells)       # it is copied to be planned
 
     def exists(self, room, levels):
-        text, size, made, held, _ = self.select(room, levels)
-        return Piece(f"exists ({text})", VALUE, VALUE, True, size, size + 2 * made, held)   # and planned in two ways
+        text, size, made, held, cells, _ = self.select(room, levels)
+        return Piece(f"exists ({text})", VALUE, VALUE, True, size, size + 2 * made, held, cells)    # and planned in two ways
 
     def in_query(self, room, levels):
         left, query = on_the_left(self.expression(room // 2, levels), ADD), self.query(room // 2, levels)
@@ -232,21 +245,21 @@ class Writer:
 
     def source(self, room, levels):
         """One table of a FROM: its text, its alias, its columns, the size of the query it may be, what that
-        holds, and how many of its columns a query gives."""
+        holds, how many of its columns a query gives, and the copies in it."""
         name = self.alias()
         if room > 40 and levels and self.rng.random() < .4:
-            text, size, made, held, columns = self.select(room, levels - 1)
-            return f"({text}) {self.rng.choice(('', 'as '))}{name}", name, columns, size, made + size, held, columns
+            text, size, made, held, cells, columns = self.select(room, levels - 1)
+            return f"({text}) {self.rng.choice(('', 'as '))}{name}", name, columns, size, made + size, held, columns, cells
         if self.rng.random() < .1:
-            return f"{self.rng.choice(('current_date', 'current_timestamp'))} {name}", name, 1, 0, 0, 0, 0
+            return f"{self.rng.choice(('current_date', 'current_timestamp'))} {name}", name, 1, 0, 0, 0, 0, 0
         table = self.rng.choice(sorted(self.tables))
-        return f"{table} {name}", name, self.tables[table], 0, 0, 0, self.tables[table] * (table in self.withs)
+        return f"{table} {name}", name, self.tables[table], 0, 0, 0, self.tables[table] * (table in self.withs), 0
 
     def tables_of(self, room, levels):
         """A FROM: every table is written with its columns, and every JOIN with those of both its sides."""
         many = self.rng.choice((1, 1, 2, 3, room // 30 + 1))
         sources = [self.source(room // many, levels) for _ in range(many)]
-        text, _, width, size, made, held, given = sources[0]
+        text, _, width, size, made, held, given, cells = sources[0]
         written, full = width, self.rng.random() < .2
         for each in sources[1:]:
             sign = " full join {} using (id)" if full else self.rng.choice((
@@ -254,28 +267,28 @@ class Writer:
             text = text + sign.format(each[0])
             width += each[2]
             written += each[2] + (0 if sign.startswith(",") else width)
-            size, made, given = size + each[3], made + each[4], given + each[6]
+            size, made, given, cells = size + each[3], made + each[4], given + each[6], cells + each[7]
             held += each[5] + given * TEXT                  # one side of a join is kept, or sorted
         if self.rng.random() < .2 and many > 1 and "," not in text:      # around one table they are no SQL
             text = f"({text})"
         return (text, [each[1:3] for each in sources], width, size + written, made + written, held, given,
-                full * (many - 1))
+                full * (many - 1), cells + written * A_STEP)
 
     def select(self, room, levels):
         """A query, its size, what is made of it, and how many columns it gives."""
-        tables, before, size, made, held = dict(self.tables), "", 0, 0, 0
+        tables, before, size, made, held, cells = dict(self.tables), "", 0, 0, 0, 0
         if room > 100 and levels and self.rng.random() < .3:
             for _ in range(self.rng.randint(1, 4)):
                 room = room * 2 // 3
-                text, its_size, its_made, its_held, columns = self.select(room // 2, levels - 1)
+                text, its_size, its_made, its_held, its_cells, columns = self.select(room // 2, levels - 1)
                 name = self.alias()
                 before += f"{', ' if before else 'with '}{name} as ({text})"
                 self.tables[name] = columns
                 self.withs.add(name)
-                size, made, held = size + its_size, made + its_made + its_size, held + its_held
-        source, aliases, width, its_size, its_made, its_held, given, merged = self.tables_of(
+                size, made, held, cells = size + its_size, made + its_made + its_size, held + its_held, cells + its_cells
+        source, aliases, width, its_size, its_made, its_held, given, merged, its_cells = self.tables_of(
             room // 3, levels - 1 if levels else 0)
-        size, made, held = size + its_size, made + its_made, held + its_held
+        size, made, held, cells = size + its_size, made + its_made, held + its_held, cells + its_cells
         outer, self.merged = self.merged, merged
         self.around.append(self.rng.choice(aliases))
         items, columns = [self.expression(room // 3, levels)], 1
@@ -286,7 +299,9 @@ class Writer:
         windows = self.rng.choice((0, 0, 0, 1, 5))
         items += [value(f"count(*) over (order by id + {at})", 2, held=NUMBER) for at in range(windows)]
         columns += windows
-        held += (columns + 1 + given + windows) * TEXT * max(windows, 1)     # with what each one sorts by
+        # with what each window sorts by
+        held += (columns + 1 + given + windows) * (NUMBER * A_WINDOW * windows if windows else TEXT)
+        cells += (columns + 1) * A_WINDOW * windows
         items.append(value("1", max(columns * windows, 1)))         # each window hands on all the columns
         self.rng.shuffle(items)
         parts, where = [*items, self.expression(room // 3, levels)], self.rng.random() < .7
@@ -300,15 +315,17 @@ class Writer:
         self.around.pop()
         self.tables, self.merged = tables, outer
         return Query(text.strip(), size + sum(each.size for each in parts), made + sum(each.made for each in parts),
-                     held + sum(each.held for each in parts), min(columns + 1, db_tools._MOST_COLUMNS))
+                     held + sum(each.held for each in parts), cells + sum(each.cells for each in parts),
+                     min(columns + 1, db_tools._MOST_COLUMNS))
 
 
 def statement(rng):
-    """One, what a server makes of it, and the bytes of all of it. Half are short, and one in four is as long as
-    it may be."""
-    text, _, made, held, columns = Writer(rng).select(rng.choice((60, 200, 900, 7000)), 9)
+    """One, what the door has to count of it at the least, the bytes a server keeps for all of it, and those of a row of
+    the answer whose values are the table's, besides. Half are short, and one in four is as long as it may be."""
+    text, _, made, held, cells, columns = Writer(rng).select(rng.choice((60, 200, 900, 7000)), 9)
     products = text.count(" * ") + text.count(" / ")
-    return text, made, bytes_of(made, held + columns * ANSWER, "numeric" in text, products)
+    return (text, made + cells * A_COPY, bytes_of(made, held + columns * ANSWER, "numeric" in text, products, cells),
+            columns * AN_ANSWER * CELL)
 
 
 def counted(sql, bounds=WIDE):
@@ -326,12 +343,13 @@ def campaign(seed, how_many):
     closest the count of the door came to what a server builds."""
     rng, passed, refused, large, closest = random.Random(seed), 0, 0, 0, math.inf
     for _ in range(how_many):
-        sql, made, held = statement(rng)
+        sql, made, held, answer = statement(rng)
         size, code = counted(sql)
         if code == "too_long":
             continue
         assert code in (None, "too_many"), (code, sql[:300])
         assert size >= made and size * MOST_BYTES >= held, sql[:600]
+        assert code or held + answer <= BOUND, (held + answer, sql[:600])
         closest = min(closest, size / made)
         large += made > db_tools._MAX_WRITTEN_OUT
         refused += code is not None
@@ -346,7 +364,7 @@ def test_what_a_server_builds_is_never_more_than_the_door_counted(monkeypatch):
     monkeypatch.setattr(db_tools, "_MAX_EXISTS", 1000)
     monkeypatch.setattr(db_tools, "_MAX_JOINS", 10_000)
     monkeypatch.setattr(db_tools, "_MAX_CONDITIONS", 10_000)
-    passed, refused, large, closest = campaign(20310102, 1500)
+    passed, refused, large, closest = campaign(20310102, 1800)
     assert passed > 700 and refused >= large > 20, "both sides of the bound were looked at"
     assert closest < 2, "the count is near what is built and no blind ceiling"
 
@@ -364,7 +382,7 @@ def shape(rng):
     """One of the shapes that build most, of a random size: its kind, its text, the bytes of it, and the code it has
     to have, if it is one that no size lets through."""
     kind = rng.choice(("signs", "columns", "zeros", "texts", "steps", "calls", "windows", "keys", "products", "copied query", "joins", "dates",
-                       "nots", "not not", "a number in quotes", "a row as a text", "a text", "a format"))
+                       "the table's values", "nots", "not not", "a number in quotes", "a row as a text", "a text", "a format"))
     many, times_ = some(rng, 1200), some(rng, 300)
     copies = ", ".join(["(1, 1)"] * times_)
     if kind == "signs":
@@ -402,7 +420,14 @@ def shape(rng):
     if kind == "windows":
         by = rng.choice(("order", "partition"))
         said = " = ".join(f"count(*) over ({by} by x + {at})" for at in range(many))
-        return kind, f"{LONG}select {said} from w", many * NUMBER + many * many * NUMBER, None
+        return kind, f"{LONG}select {said} from w", many * NUMBER + many * many * NUMBER * A_WINDOW, None
+    if kind == "the table's values":
+        sql, cells = f"select id, {', '.join(['note'] * many)} from orders", many * AN_ANSWER
+        for _ in range(rng.choice((0, some(rng, 40)))):
+            windows = rng.choice((0, 0, some(rng, 60)))
+            over = "".join(f", count(*) over (order by s.id + {at}) c{at}" for at in range(windows))
+            sql, cells = f"select s.*{over} from ({sql}) s", cells + many * (A_STEP + A_WINDOW * windows)
+        return kind, sql, cells * CELL, None
     if kind == "keys":
         sql = rng.choice(("select 1 from w order by {}", "select 1 from w group by {}", "select distinct on ({}) 1 from w",
                           "select 1 from w group by ({})", "select sum(id order by {}) from w"))
@@ -451,7 +476,8 @@ def shapes(seed, how_many):
             continue
         assert code is None or said == code, (kind, said, sql[:300])
         if said is None:
-            assert size * MOST_BYTES >= held, (kind, size, held, sql[:300])
+            assert held <= BOUND, (kind, size, held, sql[:300])
+            assert size * MOST_BYTES >= held or kind == "the table's values", (kind, size, held, sql[:300])
             largest[kind] = max(held, largest.get(kind, 0))
         for each, those in ((said is None, passed), (said is not None, refused)):
             those[kind] = those.get(kind, 0) + each
@@ -460,7 +486,7 @@ def shapes(seed, how_many):
 
 def test_the_shapes_that_build_most_are_bounded_by_what_the_door_counts():
     largest, passed, refused = shapes(20310102, 1500)
-    assert max(largest.values()) <= 127_000_000, largest
+    assert BOUND == 130_000_000 and max(largest.values()) > 90_000_000, "an estimate, for one row"
     for kind in passed:
         assert refused[kind] and bool(passed[kind]) is (kind in largest), kind
     never = {"not not", "a number in quotes", "a row as a text", "a text", "a format"}
@@ -529,7 +555,7 @@ def test_a_thousand_conditions_in_a_statement():
     bounds = {**vars(WIDE), "max_statement_chars": 100_000}
     for sql, each in (("select id from orders where id = 1 {}", "and id = 1 "), ("select id from orders where id = 1 {}", "or id = 1 "),
                       ("select {} 1 from orders", "not id, "), ("select id = 1 and {} true from orders", "id is not null, "),
-                      ("select {} 1 from orders", "(select id from buyers where id = 1 or id = 2), ")):
+                      ("select id in (select id from buyers where id = 1 {}) from orders", "or id = 2 ")):
         most = 1000 - sql.count(" and ")
         assert asked(sql.format(each * most), **bounds) and refusal(sql.format(each * (most + 1)), **bounds) == "conditions", each
 
@@ -561,25 +587,27 @@ def test_what_a_not_turns_round_is_counted_once_more_for_each():
     ("with w as ((select * from orders)) select {} from w", 5, 1),
     ("with w as (select id from orders), orders as (select * from w a, w b) select {} from orders", 5, 1),
     ("with w as (select id from orders), v as (select * from w a, w b) select {} from v", 2, 1),
-    ("select {}, count(*) over () from orders", 5, 2), ("select 1 union select {} from orders", 5, 1),
+    ("select {}, count(*) over () from orders", 5, 1 + 4),
+    ("select {}, count(*) over (), sum(id) over (order by id) from orders, buyers", 7, 2 + 2 * 4), ("select 1 union select {} from orders", 5, 1),
     ("select {} from vault, orders", 5, 2), ("select {} from orders order by id, note, total", 5, 1),
     ("select {} from (select id from orders order by note, total) x, buyers group by id, note", 3, 2), ("select distinct on (id) {} from orders", 5, 1),
 ])
 def test_a_star_costs_the_columns_it_stands_for(sql, columns, steps):
-    """As many as its FROM has, once for each table and each window of the query. A ``1`` is one column."""
-    assert counted(sql.format("*"))[0] - counted(sql.format("1"))[0] == (columns - 1) * steps
+    """As many as its FROM has, ten for each, once for each table of the query and four times for each window. A ``1``
+    is one column."""
+    assert counted(sql.format("*"))[0] - counted(sql.format("1"))[0] == (columns - 1) * steps * 10
 
 
 def test_what_a_plain_statement_costs_is_its_length_and_its_columns():
-    """By hand: the characters, twice inside a query; and of each query one, what it gives and what it reads."""
-    one = len("selectidfromorders") + 1 + (1 + 5)
+    """By hand: the characters, twice inside a query; and ten for each query, and for each column it gives and it reads."""
+    one = len("selectidfromorders") + 10 + (1 + 5) * 10
     assert counted("select id from orders")[0] == one
-    assert counted("select id from orders union all select id from orders")[0] == 2 * one - 1 + len("unionall")
+    assert counted("select id from orders union all select id from orders")[0] == 2 * one - 10 + len("unionall")
     assert counted("with w as (select id from orders) select id from w")[0] == (
-        2 * (one + len(")")) + len("withwas(") + len("selectidfromw") + 1 + (1 + 1))
+        2 * (one + len(")")) + len("withwas(") + len("selectidfromw") + 10 + (1 + 1) * 10)
     assert counted("select o.id, city from orders o, (buyers cross join (select city c from buyers) x)")[0] == (
-        2 * (len("selectcitycfrombuyers)") + 1 + (1 + 2))
-        + len("selecto.id,cityfromorderso,(buyerscrossjoin(x)") + 1 + (2 + 5 + 2 + 1) * 3)
+        2 * (len("selectcitycfrombuyers)") + 10 + (1 + 2) * 10)
+        + len("selecto.id,cityfromorderso,(buyerscrossjoin(x)") + 10 + (2 + 5 + 2 + 1) * 3 * 10)
 
 
 def test_the_longest_statement_that_is_let_through():
@@ -593,10 +621,10 @@ def test_the_longest_statement_that_is_let_through():
 
 def test_a_star_of_one_table_is_not_dearer_than_its_from_and_one_from_outside_is_the_dearest():
     of_two = "select {} from orders o join buyers b on o.id = b.id"
-    assert counted(of_two.format("b.*"))[0] - counted(of_two.format("b.x"))[0] == 2 * (7 - 1)
+    assert counted(of_two.format("b.*"))[0] - counted(of_two.format("b.x"))[0] == 2 * (7 - 1) * 10
     outside = "select 1 from orders o where exists (select {} from buyers b)"
-    assert counted(outside.format("o.*"))[0] - counted(outside.format("o.x"))[0] == (1664 - 1) * 2 * 2
-    assert counted(outside.format("b.*"))[0] - counted(outside.format("b.x"))[0] == (2 - 1) * 2 * 2
+    assert counted(outside.format("o.*"))[0] - counted(outside.format("o.x"))[0] == (1664 - 1) * 2 * 2 * 10
+    assert counted(outside.format("b.*"))[0] - counted(outside.format("b.x"))[0] == (2 - 1) * 2 * 2 * 10
     assert counted("select o.id * 2 from orders o")[0] - counted("select o.id = 2 from orders o")[0] == 1000, "no star"
 
 
@@ -607,7 +635,7 @@ def test_columns_that_double_at_each_query_are_counted(step):
         for _ in range(levels):
             sql = step.format(sql)
         return counted(sql)[1]
-    assert nested(4) is None and nested(9) is None and nested(14) == nested(40) == "too_many"
+    assert nested(4) is None and nested(7) is None and nested(9) == nested(40) == "too_many"
 
 
 def test_columns_double_with_one_star_in_each_select_list_too():
@@ -646,7 +674,7 @@ def test_every_window_hands_on_every_column():
 def test_a_column_that_full_joins_merged_is_counted_for_each_table():
     def merged(joins, sign="full"):
         tables = "".join(f" {sign} join buyers b{at} using (id)" for at in range(joins))
-        return counted(f"select {', '.join(['id = 1'] * 900)} from orders{tables}")[1]
+        return counted(f"select {', '.join(['id = 1'] * 100)} from orders{tables}")[1]
     assert merged(2) is None and merged(15) == "too_many" and merged(15, "left") is None
 
 
@@ -657,7 +685,7 @@ def test_a_column_that_full_joins_merged_is_counted_for_each_table():
     "select o.id from orders o where not exists (select b.* from buyers b where not exists (select * from orders p "
     "where p.id = b.id and p.note = o.note))"])
 def test_a_star_a_person_would_write_is_let_through(sql):
-    assert counted(sql)[1] is None and counted(sql)[0] < 2_000
+    assert counted(sql)[1] is None and counted(sql)[0] < 8_000
 
 
 # ───────────────────────────── joins ─────────────────────────────
@@ -914,6 +942,25 @@ def test_each_column_that_can_hold_a_long_number_is_counted(long, short):
     assert counted(stars.replace("a.*", ", ".join(["*"] * 40)), bounds)[1] == "too_many"
 
 
+def test_a_row_of_long_numbers_has_some_sixty_columns():
+    """Each is some 1.4 megabytes by the time it is sent: 116 of them were 163."""
+    def columns(many):
+        return counted(f"{FROM_A_TEXT}select {', '.join(['x'] * many)} from w")[1]
+    assert columns(66) is None and columns(70) == columns(116) == "too_many"
+
+
+def test_a_value_of_a_table_is_not_carried_a_hundred_thousand_times():
+    """Nothing in these is long but what the table holds: two kilobytes, in each column of each step."""
+    def carried(columns, windows=0, queries=1):
+        sql = f"select id, {', '.join(['note'] * columns)} from orders"
+        over = "".join(f", count(*) over (order by s.id + {at})" for at in range(windows))
+        for _ in range(queries):
+            sql = f"select s.*{over} from ({sql}) s"
+        return counted(sql, QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000}))[1]
+    assert carried(1000) is None and carried(20, windows=25) is None and carried(100, windows=5) is None
+    assert carried(1000, windows=2) == carried(20, windows=60) == carried(200, windows=20) == carried(1000, queries=4) == "too_many"
+
+
 @pytest.mark.parametrize("name", ["round", "trunc"])
 def test_a_number_rounded_to_many_digits_is_long(name):
     """``round(1, 16000)`` is a 1 and sixteen thousand zeros, in each column of the row as a text."""
@@ -936,20 +983,22 @@ def test_a_text_and_a_format_of_some_length_are_long_too():
 
 
 def test_what_each_column_of_a_long_number_costs():
-    """By hand: a column more is 150 in each step that holds it, and 700 in the answer."""
+    """By hand: a column more is ten and 150 in each step that holds it, and 1,300 in the answer."""
     def cost(rest):
         return counted(FROM_A_TEXT + rest)[0]
-    assert cost("select x, x from w") - cost("select x from w") == len(",x") + 1 + 150 + 700
+    assert cost("select x, x from w") - cost("select x from w") == len(",x") + 10 + 150 + 1300
     assert cost("select x from w order by x, x") - cost("select x from w order by x") == len(",x") + 150
     for sort in ("order by x", "group by x", "group by (x)"):
         assert cost(f"select x from w {sort}") - cost("select x from w") == len(sort.replace(" ", "")) + 150, sort
     assert cost("select distinct on (x) x from w") - cost("select x from w") == len("distincton(x)") + 150
     assert cost("select distinct on (x, x) x from w") - cost("select distinct on (x) x from w") == len(",x") + 150
-    assert cost("select x from w a, w b") - cost("select x from w a") == len(",wb") + 3 * 2 - 2 + 150 * (3 * 2 - 2)
-    assert cost("select x from w, now() n") - cost("select x from w") == len(",now()n") + 300 + 3 * 2 - 2 + 150 * (3 * 2 - 2)
-    assert cost("select x from w, buyers b") - cost("select x from w") == len(",buyersb") + 4 * 2 - 2 + 150 * (2 * 2 - 2)
+    assert cost("select x from w a, w b") - cost("select x from w a") == len(",wb") + (10 + 150) * (3 * 2 - 2)
+    assert cost("select x from w, now() n") - cost("select x from w") == len(",now()n") + 300 + (10 + 150) * (3 * 2 - 2)
+    assert cost("select x from w, buyers b") - cost("select x from w") == len(",buyersb") + 10 * (4 * 2 - 2) + 150 * (2 * 2 - 2)
     assert cost("select x from (select x from w) y") - cost("select x from w") == (
-        2 * (len("selectxfromw)") + 1 + 2) + len("(y") - len("w") + 150 * 3), "a query is one, what it gives and what it reads"
+        2 * (len("selectxfromw)") + 10 + 2 * 10) + len("(y") - len("w") + 150 * 3), "a query is one, what it gives and what it reads"
+    a_window = cost("select x, count(*) over () from w") - cost("select x, count(*) from w")
+    assert a_window == len("over()") + (10 * (2 + 1) + 150 * (2 + 1)) * 4, "a window holds what a query of four tables does"
 
 
 def test_a_question_with_a_cast_to_numeric_is_let_through():
@@ -960,7 +1009,7 @@ def test_a_question_with_a_cast_to_numeric_is_let_through():
                    "(partition by city order by t desc) best from paid) select city, to_char(m, 'YYYY-MM') m, round(t::numeric, 2) t, "
                    "n, round((100.0 * (t - before) / nullif(before, 0))::numeric, 1) change, best, round(t::numeric / n, 2) mean "
                    "from ranked where best <= 12 order by city, m")[1] is None
-    assert counted(f"select {', '.join(['o.*'] * 20)}, round(total::numeric, 2) from orders o")[1] is None
+    assert counted(f"select {', '.join(['o.*'] * 12)}, round(total::numeric, 2) from orders o")[1] is None, "sixty columns"
 
 
 # ───────────────────────────── the shapes that build most ─────────────────────────────
@@ -1052,7 +1101,7 @@ def test_a_query_is_counted_once_for_each_query_around_it():
             sql = f"select ({sql}) from orders"
         return counted(sql)
     (one, _), (two, _) = nested(1), nested(2)
-    assert 1900 < two - one < 2200 and nested(20)[1] is None and nested(60)[1] == "too_many"
+    assert 2000 < two - one < 2300 and nested(20)[1] is None and nested(60)[1] == "too_many"
     in_case, in_call = (counted(f"select (select {each} from orders) from orders")[0]
                         for each in (f"case when {long_sum(500)} then 1 end", f"max({long_sum(500)})"))
     assert 0 < in_case + 300 - in_call < 60, "and a CASE is in the query it is written in"

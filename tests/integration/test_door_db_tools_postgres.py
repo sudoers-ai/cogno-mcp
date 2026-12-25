@@ -444,7 +444,7 @@ def test_the_longest_number_is_as_long_as_the_door_takes_it_to_be(admin):
 
 
 @pytest.mark.parametrize("sql", [
-    f"with w as (select many::numeric x from sizes) select {', '.join(['x'] * 110)} from w",
+    f"with w as (select many::numeric x from sizes) select {', '.join(['x'] * 64)} from w",
     f"with w as (select many::numeric x from sizes) select ({'- ' * 100}x, 1) in ({pairs(9)}) from w",
     f"with w as (select many::numeric x from sizes) select coalesce({', '.join(f'sum(x order by {at})' for at in range(180))}) "
     "from w"],

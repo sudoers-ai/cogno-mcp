@@ -42,9 +42,9 @@ What the HOST MUST do, for nothing here can (``docs/DOOR.md`` says how):
   once, and the server goes on until it looks at its clock;
 * the LOGIN the door connects with MUST have ``SELECT`` on the listed tables and nothing else, a ``CONNECTION
   LIMIT``, a small ``work_mem``, a ``temp_file_limit`` and ``jit = off``;
-* each process of the server MUST have a bound on its memory, from the operating system. The heaviest
-  statement that is let through holds some hundred megabytes for one row, by our estimate, and 130 at most;
-  it holds more if a listed table keeps values that are long themselves.
+* each process of the server MUST have a bound on its memory, from the operating system. What the count lets
+  through holds 130 megabytes at most for ONE ROW: an estimate, worked out from what PostgreSQL keeps of a value and
+  not measured, for tables whose values have some two kilobytes at most. The rows of a statement are not in it.
 """
 
 from __future__ import annotations
@@ -359,8 +359,9 @@ _MAX_JOINS = 16
 _MAX_CONDITIONS = 1_000
 #: How long, in characters, a statement may be once every copy the server makes is written out
 #: (``_Reader.written_out``). It is the ceiling of ``max_statement_chars``, so what is refused here is refused for
-#: its copies. A character copied is some hundred bytes in a server, and what ``_COSTS`` and ``_CELL`` add is
-#: priced at 1,300 bytes each at most, for the longest number there is: so all of it is some 130 megabytes.
+#: its copies. A character copied is some hundred bytes in a server, and what ``_COSTS``, ``_CELL`` and ``_COLUMN``
+#: add is priced at 1,300 bytes each at most, for the longest number there is. So the bound is some 130 megabytes for
+#: ONE ROW, and it is an estimate: the tests work it out again from the copies a server makes, and measure none.
 _MAX_WRITTEN_OUT = _CEILINGS["max_statement_chars"]
 #: The most columns PostgreSQL gives one query.
 _MOST_COLUMNS = 1_664
@@ -383,9 +384,16 @@ _PRODUCTS = 4
 #: ``J`` is seven characters); and what ROUND or TRUNC write when they are asked for more digits than
 #: ``_MAX_DIGITS``, up to sixteen thousand zeros, or for as many as an expression says.
 _SHORT_TEXT = 100
-#: What each column costs in a statement that may hold a long value: for each step that holds it, and each column of the answer besides: that row is
-#: kept twice, and measured as a text.
-_CELL, _ANSWER_CELL = 150, 700
+#: What each column costs in a statement that may hold a long value: for each step that holds it, and each column of
+#: the answer besides. That row is kept by three steps of ours and written as a text twice, to be measured and to be
+#: sent, each time in a buffer that doubles: some 1.4 megabytes for each long number in it.
+_CELL, _ANSWER_CELL = 150, 1_300
+#: What each column costs in ANY statement, for each step that carries it: a table may hold a text of some kilobytes,
+#: and every step keeps the row.
+_COLUMN = 10
+#: How many steps a window is. It stores the rows, and keeps besides the first of them, the one it is at and those it
+#: compares.
+_WINDOW = 4
 #: A number with an exponent, inside a text: ``'1e130000'::numeric::text`` is so many characters, and a
 #: planner that works out what is constant keeps them in each copy.
 _EXPONENT = re.compile(r"[0-9._]e[-+]?[0-9][0-9_]{2}", re.I)
@@ -551,7 +559,7 @@ class _Reader:
         of a table that is not in its FROM is one of a query around it."""
         columns = level.items - len(level.stars) + sum(
             level.width if star in level.names or not star else _MOST_COLUMNS for star in level.stars)
-        level.built += (columns + level.width) * max(level.steps, 1) * level.depth + level.on * level.outer
+        level.built += (columns + level.width) * max(level.steps, 1) * level.depth * _COLUMN + level.on * level.outer
         level.columns = max(level.columns, min(columns, _MOST_COLUMNS))
         level.kept += (min(columns, _MOST_COLUMNS) + level.given + level.keys) * max(level.steps, 1)
         level.items, level.width, level.steps, level.names, level.stars = 1, 0, 0, set(), []
@@ -802,7 +810,7 @@ class _Reader:
                 level.base = level.base or level.operand
                 level.built += level.base
             self._new_operand(level)
-        level.steps += word == "over"
+        level.steps += _WINDOW * (word == "over")
         level.operand += _COSTS.get(word, 0)
         if word == "by" or word in _CLAUSE_ENDS or word == "select":
             level.sorting = word == "by"

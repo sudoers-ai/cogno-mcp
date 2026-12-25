@@ -27,7 +27,8 @@
   pattern of `LIKE` is written in quotes, products and deviations are counted. No long value is made: a number
   has at most 40 digits and an exponent of at most 40, in quotes too, a text at most 2,000 characters, the format
   of `to_char` is written in quotes, and a row is compared and never cast, counted or sorted by. One that a table
-  holds is counted each time a sign, a cast, a call or a column uses it. Parentheses in a `FROM` hold a
+  holds is counted each time a sign, a cast, a call or a column uses it. What the count lets through is 130 megabytes
+  at most for one row, by an estimate. Parentheses in a `FROM` hold a
   join or a query, as in PostgreSQL, and are refused around one table. A statement has at most 16 joins and 1,000
   of `AND`, `OR` and `NOT`, and `NOT` does not follow `NOT`. It runs in a
   read-only transaction whose mode, timeout, `search_path` (which must be empty) and login are asked before
