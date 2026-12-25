@@ -281,6 +281,8 @@ def test_what_a_server_builds_is_never_more_than_the_door_counted(monkeypatch):
     """With no bound on how deep the copies are, so that the count alone is what refuses."""
     monkeypatch.setattr(db_tools, "_MAX_COPIED", 1000)
     monkeypatch.setattr(db_tools, "_MAX_EXISTS", 1000)
+    monkeypatch.setattr(db_tools, "_MAX_JOINS", 10_000)
+    monkeypatch.setattr(db_tools, "_MAX_CONDITIONS", 10_000)
     passed, refused, large, closest = campaign(20310102, 1500)
     assert passed > 800 and refused >= large > 20, "both sides of the bound were looked at"
     assert closest < 2, "the count is near what is built and no blind ceiling"
@@ -436,7 +438,7 @@ def test_columns_double_with_one_star_in_each_select_list_too():
 
 def test_a_wide_query_that_is_read_many_times_is_counted_each_time():
     wide = f"with w as (select {', '.join(['o.*'] * 100)} from orders o) select count(*) from w w0"
-    joined = "".join(f" cross join w w{at}" for at in range(1, 30))
+    joined = "".join(f", w w{at}" for at in range(1, 30))
     assert counted(wide)[1] is None and counted(wide + joined)[1] == "too_many"
 
 
@@ -450,8 +452,8 @@ def test_every_window_hands_on_every_column():
 def test_a_column_that_full_joins_merged_is_counted_for_each_table():
     def merged(joins, sign="full"):
         tables = "".join(f" {sign} join buyers b{at} using (id)" for at in range(joins))
-        return counted(f"select {'id = 1 or ' * 600} true from orders{tables}")[1]
-    assert merged(5) is None and merged(50) == "too_many" and merged(50, "left") is None
+        return counted(f"select {', '.join(['id = 1'] * 900)} from orders{tables}")[1]
+    assert merged(2) is None and merged(15) == "too_many" and merged(15, "left") is None
 
 
 @pytest.mark.parametrize("sql", [
@@ -462,6 +464,64 @@ def test_a_column_that_full_joins_merged_is_counted_for_each_table():
     "where p.id = b.id and p.note = o.note))"])
 def test_a_star_a_person_would_write_is_let_through(sql):
     assert counted(sql)[1] is None and counted(sql)[0] < 2_000
+
+
+# ───────────────────────────── joins ─────────────────────────────
+
+def nested_joins(how_many, on, sign="left join"):
+    """The last table is inside all the others: ``a left join (b left join c on …) on …``."""
+    sql = f"buyers b{how_many}"
+    for at in range(how_many - 1, -1, -1):
+        sql = f"buyers b{at} {sign} {sql if at == how_many - 1 else f'({sql})'} on {on}"
+    return f"select 1 from {sql}"
+
+
+@pytest.mark.parametrize("joins", [
+    lambda n: "select 1 from orders" + " cross join buyers" * n, lambda n: nested_joins(n, "true"),
+    lambda n: "select 1 from orders o" + "".join(f" left outer join buyers b{at} using (id)" for at in range(n)),
+    lambda n: "select 1 from " + ", ".join(["orders join buyers using (id)"] * n),
+    lambda n: "with " + ", ".join(f"w{at} as (select 1 from orders join buyers using (id))" for at in range(n)) + " select 1 from orders",
+    lambda n: "select " + ", ".join(["(select 1 from orders join buyers using (id))"] * n) + " from orders",
+    lambda n: "select 1 from orders" + " join buyers on true" * (n - 1) + " where exists (select 1 from orders join buyers using (id))"],
+    ids=["cross", "nested", "left", "comma", "with", "scalar", "exists"])
+def test_a_statement_has_sixteen_joins_in_all_its_queries(joins):
+    assert asked(joins(16), **vars(WIDE))
+    for more in (17, 60):
+        assert refusal(joins(more), **{**vars(WIDE), "max_statement_chars": 100_000}) == "joins"
+
+
+def test_a_join_that_is_a_name_or_a_text_is_none():
+    assert asked("select " + ", ".join(["o.join", "'a join b'", "id as join"] * 17) + " from orders o", **vars(WIDE))
+
+
+@pytest.mark.parametrize("sign, times", [("left join", 1), ("right outer join", 1), ("join", 0), ("inner join", 0)])
+def test_the_condition_of_a_join_is_counted_once_more_for_each_outer_join(sign, times):
+    """A planner that may change their order keeps a copy of each condition for the others."""
+    def long(joins, form):
+        on = f"b0.id in ({', '.join(['1'] * 100)})"
+        plain, longer = (counted(form(joins, each))[0] for each in (on, on.replace("1)", "1, 77777)")))
+        return longer - plain
+    flat = lambda joins, on: "select 1 from orders o" + "".join(f" {sign} buyers b{at} on {on}" for at in range(joins))
+    one = len(",77777") + len("b0.idin(")                   # one item more: the left side is written once more
+    for joins in (1, 4, 16):
+        assert long(joins, flat) == one * joins * (1 + times * joins)
+        assert long(joins, lambda joins, on: nested_joins(joins, on, sign)) == one * joins * (1 + times * joins)
+
+
+def test_a_long_condition_in_many_outer_joins_is_refused():
+    bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
+    on = " or ".join(["b0.id = b1.id"] * 60)
+    assert counted(nested_joins(16, on), bounds)[1] == "too_many" and counted(nested_joins(16, on, "join"), bounds)[1] is None
+    assert counted(nested_joins(16, "b0.id = b1.id and b0.city is not null"), bounds)[1] is None
+
+
+def test_what_follows_the_condition_of_a_join_is_not_in_it():
+    for rest in ("where {}", "join buyers c using (id) where {}", ", orders p where {}", "group by {}", "order by {}"):
+        def cost(what, sign):
+            return counted("select 1 from orders o {} join buyers b on true ".replace("{}", sign) + rest.replace("{}", what))[0]
+        assert cost("id = 77777", "left") - cost("id = 7", "left") == cost("id = 77777", "") - cost("id = 7", "") == 4, rest
+    in_a_query = "select 1 from orders o left join (select id from buyers where id = {}) b on true"
+    assert counted(in_a_query.format(77777))[0] - counted(in_a_query.format(7))[0] == 4 * 2
 
 
 # ───────────────────────────── a value the agent makes ─────────────────────────────

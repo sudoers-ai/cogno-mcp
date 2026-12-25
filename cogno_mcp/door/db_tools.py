@@ -66,6 +66,7 @@ ANSWERS: "Mapping[str, str]" = MappingProxyType({
     "number": "a number has at most 40 digits and an exponent of at most 40, in quotes too",
     "text": "a text in quotes has at most 2000 characters",
     "pattern": "the pattern of LIKE and the format of to_char are a text in quotes, written right there",
+    "joins": "a statement has at most 16 joins, those of its sub-queries included",
     "conditions": "one NOT does not follow another, and a statement has at most 1000 of AND, OR and NOT",
     "trim": "btrim takes one argument: the text whose spaces it removes",
     "no_table": "the statement reads none of the tables db_schema lists",
@@ -330,6 +331,9 @@ _MAX_COPIED = 1
 #: How many EXISTS may be open at once. A planner that cannot turn one into a join plans it in two ways, with
 #: all that is in it: each one inside another doubles the plannings. Two say «who has them all».
 _MAX_EXISTS = 2
+#: How many JOINs a statement may have, in all its queries together. A planner that can change the order of outer
+#: joins (PostgreSQL 16 and later) keeps a copy of the condition of each for the others: ``_Level.on``.
+_MAX_JOINS = 16
 #: How many AND, OR and NOT a statement may have. A planner turns a NOT round: it writes again each of the
 #: conditions under it, so what is in the parentheses of one is counted once more, as in a query. ``NOT NOT``,
 #: which would do it with no parenthesis to count, is not read.
@@ -402,6 +406,8 @@ class _Level:
     given: int = 0              #: …and those of them that a query of the agent's gives, and no table
     keys: int = 0               #: what an ORDER BY, a GROUP BY and the like sort by: a column more, each
     sorting: bool = False       #: …and the commas here separate such
+    on: int = 0                 #: the length of what follows its ONs…
+    outer: int = 0              #: …and its outer joins, for each of which a planner may write that again
     steps: int = 0              #: the tables and the windows: a plan has a step for each…
     stars: "list[str]" = field(default_factory=list)    #: …and this is whose columns its ``*`` stand for
     columns: int = 0            #: the most columns a query of this level gives
@@ -428,7 +434,7 @@ class _Reader:
         self.out: "list[str]" = []
         self.tables: "set[str]" = set()         # every name that stood where a table's does
         self._levels = [_Level("statement")]
-        self._open = self._terms = self._exists = self._full = self._conditions = 0
+        self._open = self._terms = self._exists = self._full = self._joins = self._conditions = 0
         self._before = self._before_that = ""
         self._ended = False                     # did a value, or a table, end just before?
         self._type_next = False
@@ -439,7 +445,7 @@ class _Reader:
     def read(self, tokens: "list[tuple[str, str]]") -> str:
         for at, (kind, text) in enumerate(tokens):
             (after_kind, after), (_, then) = (tokens[at + 1:at + 3] + [("", "")] * 2)[:2]
-            self._levels[-1].operand += len(text) * self._levels[-1].depth
+            self._add(self._levels[-1], len(text) * self._levels[-1].depth)
             if self._type_next and text not in _TYPES:
                 raise QueryRefused("type")
             if kind == "string":
@@ -491,6 +497,11 @@ class _Reader:
         if self._terms > self._limits.max_terms:
             raise QueryRefused("too_many")
 
+    def _add(self, level: _Level, length: int) -> None:
+        level.operand += length
+        if level.clause == "from" and level.condition:
+            level.on += length
+
     def _new_operand(self, level: _Level) -> None:
         level.built += level.operand
         level.copies = level.operand = 0
@@ -500,11 +511,11 @@ class _Reader:
         of a table that is not in its FROM is one of a query around it."""
         columns = level.items - len(level.stars) + sum(
             level.width if star in level.names or not star else _MOST_COLUMNS for star in level.stars)
-        level.built += (columns + level.width) * max(level.steps, 1) * level.depth
+        level.built += (columns + level.width) * max(level.steps, 1) * level.depth + level.on * level.outer
         level.columns = max(level.columns, min(columns, _MOST_COLUMNS))
         self._cells += (min(columns, _MOST_COLUMNS) + level.given + level.keys) * max(level.steps, 1)
         level.items, level.width, level.steps, level.names, level.stars = 1, 0, 0, set(), []
-        level.given, level.keys = 0, 0
+        level.given = level.keys = level.on = level.outer = 0
 
     # — values
 
@@ -620,13 +631,15 @@ class _Reader:
             parent.width += level.width
             parent.given += level.given
             parent.keys += level.keys
+            parent.on += level.on
+            parent.outer += level.outer
             parent.steps += level.steps
             parent.names |= level.names
         if parent.naming and level.kind == "list" and level.opener != "using":  # a call, where a table stands
             parent.width, parent.steps, parent.given = parent.width + 1, parent.steps + 1, parent.given + 1
         if level.kind == "in":
-            parent.operand *= level.items
-        parent.operand += (level.built + level.operand) * (2 if level.opener == "exists" else 1)
+            self._add(parent, parent.operand * (level.items - 1))
+        self._add(parent, (level.built + level.operand) * (2 if level.opener == "exists" else 1))
         return level
 
     def _star(self, level: _Level, after: str) -> None:
@@ -719,7 +732,7 @@ class _Reader:
             level.deepest = max(level.deepest, level.copies)
             if word == "between":
                 level.between = True
-                level.operand *= 2
+                self._add(level, level.operand)
         elif word == "and" and level.between:
             level.between = False
         elif word in _NEW_OPERAND:
@@ -750,6 +763,10 @@ class _Reader:
         elif word == "on" or word in _JOINS:
             level.condition = word == "on"
             self._full += word == "full"
+            self._joins += word == "join"
+            level.outer += word in ("left", "right", "full")
+            if self._joins > _MAX_JOINS:
+                raise QueryRefused("joins")
         elif word in _CLAUSE_ENDS:
             level.clause = ""
             level.offset = level.offset or word == "offset"

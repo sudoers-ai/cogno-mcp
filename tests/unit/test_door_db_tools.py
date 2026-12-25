@@ -720,6 +720,7 @@ REFUSED = {
     "text": ["select '" + "x" * 2001 + "' from orders"],
     "pattern": ["select to_char(id, note) from orders", "select id from orders where note like note"],
     "trim": ["select btrim(note, 'a') from orders"],
+    "joins": ["select 1 from orders" + " cross join buyers" * 17],
     "conditions": ["select not not true from orders", "select id from orders where not not not (id = 1)"],
 }
 
