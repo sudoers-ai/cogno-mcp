@@ -264,6 +264,46 @@ def test_the_planner_does_not_multiply_what_is_nested(admin, schema, shape):
     assert many_ms < 6 * few_ms + 25
 
 
+def hashes(plan):
+    """The steps of a plan that keep rows in a hash."""
+    return [node["Node Type"] for node in nodes(plan)
+            if node["Node Type"] in ("Hash", "Hash Join") or node.get("Strategy") in ("Hashed", "Mixed")]
+
+
+KEEPS_ROWS = {
+    "except": "select a.id * 5000 + b.id from parts a, parts b except select id from orders",
+    "intersect": "select a.id * 5000 + b.id from parts a, parts b intersect all select id from orders",
+    "join-on-one-value": "select count(*) from parts a join (select b.id from parts b, parts c) x on x.id * 0 = a.id * 0",
+    "group": "select id, count(*) from parts group by id", "distinct": "select distinct note from orders",
+    "union": "select id from parts union select id from orders",
+    "in-a-condition": "select id from parts where id in (select a.id from parts a, parts b where a.id + 0 = a.id)",
+    "exists": "select id from parts p where exists (select 1 from orders o where o.id = p.id)",
+}
+
+
+def prepared_plan(admin, schema, sql):
+    """The plan of ``sql`` in a transaction that was prepared as the door prepares it."""
+    with admin.transaction():
+        for text in db_tools._PREPARE:
+            admin.execute(text.format(timeout_ms=5000))
+        return explained(admin, schema, sql, "VERBOSE")["Plan"]
+
+
+@pytest.mark.parametrize("shape", KEEPS_ROWS)
+def test_the_prepared_transaction_keeps_no_rows_in_a_hash(admin, schema, shape):
+    assert hashes(prepared_plan(admin, schema, KEEPS_ROWS[shape])) == []
+
+
+def test_without_the_two_settings_a_server_does_keep_them_in_a_hash(admin, schema):
+    assert hashes(explained(admin, schema, KEEPS_ROWS["except"], "VERBOSE")["Plan"]), "CONTROL"
+
+
+def test_the_hash_of_an_in_is_the_one_no_setting_turns_off(admin, schema):
+    """What ``docs/DOOR.md`` says of it, in the words of the server: if this fails, the page is to be corrected."""
+    sql = "select (id in (select a.id from parts a, parts b where a.id + 0 = a.id)) is null from orders"
+    assert "hashed SubPlan" in json.dumps(prepared_plan(admin, schema, sql))
+
+
 # ───────────────────────────── what it builds before it runs ─────────────────────────────
 
 def said_of(admin, text):

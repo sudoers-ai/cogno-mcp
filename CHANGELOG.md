@@ -31,7 +31,8 @@
   join or a query, as in PostgreSQL, and are refused around one table. A statement has at most 16 joins and 1,000
   of `AND`, `OR` and `NOT`, and `NOT` does not follow `NOT`. It runs in a
   read-only transaction whose mode, timeout, `search_path` (which must be empty) and login are asked before
-  it. The agent is answered when the clock ends and a cancelled caller is let go at once, whatever the driver
+  it, and in which the two hashes that keep rows in memory without a bound (`enable_hashagg`, `enable_hashjoin`)
+  are off. The agent is answered when the clock ends and a cancelled caller is let go at once, whatever the driver
   does; the connection is then closed over it. `QueryLimits`, the scope and the list have no default, and
   each limit has a ceiling; a name that looks like a secret's, in English, Portuguese or Spanish, cannot be
   listed. A failure reaches the agent and the log (`agent_database_failed`) as a closed code and the

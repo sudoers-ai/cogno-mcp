@@ -236,9 +236,25 @@ not a measure of your server; and it is for tables whose values are of an ordina
 - **A `CONNECTION LIMIT` a little above `max_concurrent`.** A server looks at `statement_timeout` between steps and
   not inside one function call, so an abandoned statement may hold its connection for a while after its place was
   given away.
-- **A `temp_file_limit` and little `work_mem`.** Each sort and each hash of a statement may use `work_mem` whole, and
-  a statement may have hundreds (`count(distinct …)` sorts by itself); what does not fit goes to disk until
-  `temp_file_limit` stops it.
+- **What the rows of a statement take is bounded by the login's settings, and not by the door.** The door counts what
+  one ROW can make a server hold. For all of them together it does one thing: it turns off, in the transaction of
+  each statement, the two hashes that keep rows in memory without a bound (`SET LOCAL enable_hashagg = off`,
+  `SET LOCAL enable_hashjoin = off`): that of an `EXCEPT` or an `INTERSECT`, and that of a join whose rows have all one
+  value. What a statement groups, joins and subtracts is then sorted, or gone over in a loop, and a sort goes to disk.
+  The rest is yours:
+
+  | setting | what it bounds | what it does not |
+  | --- | --- | --- |
+  | `work_mem` | what **each** sort and each query kept for later holds in memory before it goes to disk. A statement may have hundreds (`count(distinct …)` sorts by itself), so keep it small | how many there are; the size of one value or one row |
+  | `hash_mem_multiplier` (PostgreSQL 13 and later; 2 by default from 15) | how much a hash is **expected** to take, in times `work_mem`, for the planner to choose it. Keep it at 1 | what a hash takes once it was chosen, when the planner was wrong |
+  | `temp_file_limit` | what a statement's sorts write to disk; past it, it fails (`failed`) | memory |
+  | `statement_timeout` | how long all of it goes on. The door sets it to `timeout_ms` in each transaction, over the one of the login; the login's is for whatever else it is used for | what is held meanwhile |
+  | the memory of each server process, or of the container, from the operating system | everything, and the two that nothing else does: the hash of an `IN (SELECT …)`, and the size of a value | |
+
+- **The hash of an `IN (SELECT …)` is not bounded by the door.** PostgreSQL has no setting that turns it off. In
+  `(a in (select …)) is null` and in `not in (select …)` the rows of the query are kept in a hash, chosen by how many a
+  planner expects, and it grows in memory with those that come, without going to disk, until the statement ends or its
+  clock does. So a short `timeout_ms` and the bound of the operating system are what hold it.
 - **`jit = off`.** To compile a long expression may take longer than to run it, and the clock waits meanwhile.
 - **A ceiling on the memory of each of the server's processes, from the operating system.** The settings above bound
   sorts and files; none of them bounds the size of a value or of a row. Leave room above the 130 megabytes and above

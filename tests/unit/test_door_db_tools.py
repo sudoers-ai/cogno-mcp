@@ -96,6 +96,7 @@ class Fake:
             except asyncio.CancelledError:
                 self.cancels += 1
         self.is_now = dict(self.login)
+        self.hashes, self.ran_with = {"hashagg": "on", "hashjoin": "on"}, None      # of a server, by default
         return self
 
     def cursor(self):
@@ -121,6 +122,8 @@ class Fake:
                                    ("mark", "LOCAL cogno_door.mark = '(.*)'")):
                     if found := re.fullmatch("SET " + sets, text):
                         self.is_now[what] = {"ONLY": "on", "''": '""'}.get(found[1], found[1])
+                if found := re.fullmatch("SET LOCAL enable_(hashagg|hashjoin) = (on|off)", text):
+                    self.hashes[found[1]] = found[2]
         elif "transaction_read_only" in text:
             self.answer = self.session if self.session is not None else [tuple(self.is_now.values())]
         else:
@@ -141,6 +144,7 @@ class Fake:
                     raise
 
     async def _statement(self, text, params):
+        self.ran_with = dict(self.hashes)
         self.running += 1
         self.peak = max(self.peak, self.running)
         try:
@@ -1115,12 +1119,37 @@ async def test_the_statement_runs_last_in_a_transaction_that_was_asked_what_it_i
     answer = await ask(db)
     assert answer.is_error is False and answer.detail == {"tables": ["orders"]}
     texts = [text for text, _, _ in db.sent]
-    assert texts[:4] == ["SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = 700",
-                         "SET LOCAL search_path = ''", "SET LOCAL cogno_door.mark = 'open'"]
+    assert texts[:6] == ["SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = 700",
+                         "SET LOCAL search_path = ''", "SET LOCAL enable_hashagg = off",
+                         "SET LOCAL enable_hashjoin = off", "SET LOCAL cogno_door.mark = 'open'"]
     for asked_of in ("transaction_read_only", "statement_timeout", "search_path", "cogno_door.mark", "rolsuper"):
-        assert asked_of in texts[4]
-    assert len(texts) == 6 and db.sent[5] == (scoped("select id from orders").sql, ("acme",), True)
+        assert asked_of in texts[6]
+    assert len(texts) == 8 and db.sent[7] == (scoped("select id from orders").sql, ("acme",), True)
     assert db.closed == 1
+
+
+@pytest.mark.parametrize("sql", [
+    "select id, (id in (select b.id from buyers b, buyers c where b.id + 0 = b.id)) is null from orders",
+    "select b.id from buyers b, buyers c except select id from orders",
+    "select b.id from buyers b, buyers c intersect all select id from orders",
+    "select count(*) from orders o join (select b.id from buyers b, buyers c) x on x.id * 0 = o.id * 0",
+    "select id, count(*) from orders group by id", "select distinct note from orders"],
+    ids=["in", "except", "intersect", "join-on-one-value", "group", "distinct"])
+async def test_what_keeps_its_rows_in_memory_runs_with_no_hash_in_the_transaction_that_was_marked(sql):
+    """The hash of an EXCEPT, or of a join whose rows have all one value, never goes to disk. Both are turned off
+    before the statement, in its own transaction: the mark that is asked for comes after them, so a session that
+    has the mark has them too, and one that commits by itself has none of the three and runs nothing."""
+    db = Fake()
+    assert (await ask(db, sql)).is_error is False
+    texts = [text for text, _, _ in db.sent]
+    off = [texts.index(f"SET LOCAL enable_{name} = off") for name in ("hashagg", "hashjoin")]
+    began, marked, ran = texts.index("SET TRANSACTION READ ONLY"), texts.index("SET LOCAL cogno_door.mark = 'open'"), len(texts) - 1
+    assert began < min(off) and max(off) < marked < ran and texts[ran] == scoped(sql).sql
+    assert db.ran_with == {"hashagg": "off", "hashjoin": "off"} and len(db.scopes) == db.closed == 1
+    assert not [text for text in texts if text.upper().startswith(("COMMIT", "ROLLBACK", "BEGIN", "RESET"))]
+    by_itself = Fake(autocommit=True)                       # CONTROL: there a SET LOCAL does nothing
+    assert (await ask(by_itself, sql)).detail["code"] == "session"
+    assert by_itself.ran_with is None and set(by_itself.hashes.values()) == {"on"}
 
 
 #: A login that brings from home what the session is asked for, on a connection that commits by itself.
@@ -1387,7 +1416,7 @@ async def test_nothing_more_is_sent_for_an_abandoned_call(grace):
     answer = await (await tools.open(door_call())).call(DB_QUERY, {"sql": "select id from orders"})
     assert answer.detail["code"] == "timeout"
     await until(lambda: not tools._tasks)                   # the driver has gone on, and ended
-    assert db.cancels == 2 and len(db.sent) == 5 and db.queries == [] and db.closed == 1
+    assert db.cancels == 2 and len(db.sent) == len(db_tools._PREPARE) + 1 == 7 and db.queries == [] and db.closed == 1
 
     db, call = Fake(), db_tools._Call()                     # and while it waits for its place
     call.abandoned = True

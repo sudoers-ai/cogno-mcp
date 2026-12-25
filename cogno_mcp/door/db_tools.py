@@ -927,9 +927,16 @@ def render_rows(columns: "Sequence[str]", rows: "Sequence[Sequence[Any]]", *, mo
 # ───────────────────────────── the tools ─────────────────────────────
 
 #: What prepares the session. The last one is a mark of ours, which holds in a transaction and nowhere
-#: else: a connection that commits by itself does none of the four, and says nothing of it.
+#: else: a connection that commits by itself does none of the six, and says nothing of it.
+#:
+#: The two before it are what the ROWS of a statement are bounded by. A hash keeps them in memory: that of an
+#: EXCEPT or an INTERSECT whatever it takes, and that of a join when they all have one value (``on a.x * 0 = b.x * 0``),
+#: since a planner chooses a hash by the rows it EXPECTS. With both off, what a statement groups, joins and
+#: subtracts is sorted, or gone over in a loop, and a sort goes to disk past ``work_mem`` and stops at
+#: ``temp_file_limit``, which are the login's. No setting turns off the hash of an ``IN (SELECT …)``: ``docs/DOOR.md`` says what bounds it.
 _PREPARE = ("SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = {timeout_ms}",
-            "SET LOCAL search_path = ''", "SET LOCAL cogno_door.mark = 'open'")
+            "SET LOCAL search_path = ''", "SET LOCAL enable_hashagg = off", "SET LOCAL enable_hashjoin = off",
+            "SET LOCAL cogno_door.mark = 'open'")
 #: What the session IS, asked after it was prepared and before the agent's statement…
 _SESSION = ("SELECT pg_catalog.current_setting('transaction_read_only'), "
             "(SELECT setting FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'), "
