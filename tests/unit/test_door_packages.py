@@ -93,6 +93,12 @@ def test_an_answer_is_a_plain_read_unless_the_package_says_otherwise():
     assert dataclasses.astuple(answer) == ("three rows", False, 200, "", None)
 
 
+def test_the_text_of_an_answer_is_not_in_its_repr():
+    answer = PackageAnswer(text="QUARTZ-NOTE of person-1", status=404, is_error=True, action="read")
+    assert "QUARTZ" not in repr(answer) and "QUARTZ" not in f"{answer}" and answer.text.startswith("QUARTZ")
+    assert repr(answer) == "PackageAnswer(is_error=True, status=404, action='read', detail=None)"
+
+
 def test_what_the_door_read_cannot_be_rewritten_by_a_package():
     with pytest.raises(dataclasses.FrozenInstanceError):
         CALL.tenant_id = "beta"

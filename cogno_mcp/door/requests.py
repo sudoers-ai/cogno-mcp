@@ -41,7 +41,8 @@ is born ``done``: it never waited, nobody decided it, and it counts against no c
 so nothing the proposer still holds can change what the person approved.
 
 **The numbers are the host's** (:class:`AgentRequestRules`): how long a request waits, how much a
-plan may hold and how much a company may ask for in an hour have no default here.
+plan may hold, how much a company may ask for in an hour and how long a process may be silent before
+it counts as dead have no default here.
 """
 
 from __future__ import annotations
@@ -52,10 +53,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Collection, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 # ───────────────────────────── the rules' numbers ─────────────────────────────
-
-#: An approval not begun, or an execution not finished, after this many minutes is a process that
-#: died: the first reads ``not_executed``, the second ``unknown``.
-STALLED_MIN = 10
 
 #: The agent's own sentence is cut here.
 MAX_REASON_CHARS = 200
@@ -104,9 +101,11 @@ class AgentRequestRules:
     max_people: int                 #: the most messages to people one plan may hold
     limits: AgentRequestLimits      #: the hourly ceilings of a call that brings none of its own
     visible: "Callable[[str], str]"
+    #: An approval not begun, or an execution not finished, after this many minutes is a process that
+    #: died: the first reads ``not_executed`` and is never begun, the second reads ``unknown``.
+    stalled_minutes: int
     #: The host's own item codes, besides :data:`ITEM_RESULTS`.
     extra_codes: "frozenset[str]" = frozenset()
-    stalled_minutes: int = STALLED_MIN
     max_reason_chars: int = MAX_REASON_CHARS
 
     def __post_init__(self) -> None:
@@ -346,9 +345,12 @@ def settle(selected: "Sequence[int]", results: "Sequence[str]", *,
     return (STATUS_DONE if ok else STATUS_FAILED), codes
 
 
-def request_state(request: AgentRequest, now: datetime, *,
-                  stalled_minutes: int = STALLED_MIN) -> str:
-    """What a reader is told: the stored status, except where the clock has overtaken it."""
+def request_state(request: AgentRequest, now: datetime, *, stalled_minutes: int) -> str:
+    """What a reader is told: the stored status, except where the clock has overtaken it.
+
+    ``stalled_minutes`` is the queue's own (:attr:`AgentRequestRules.stalled_minutes`), and there is no
+    default to forget it by: with another window a reader is told ``not_executed`` of a request
+    :meth:`AgentRequestStore.begin` still runs."""
     stalled = now - timedelta(minutes=stalled_minutes)
     if request.status == STATUS_PENDING and now >= request.expires_at:
         return STATUS_EXPIRED
@@ -378,7 +380,8 @@ class AgentRequestStore(Protocol):
         ...
 
     async def get(self, tenant_id: str, identity_id: str, number: int) -> "Optional[AgentRequest]":
-        """This identity's request, or ``None``. Read its state with :func:`request_state`."""
+        """This identity's request, or ``None``. Read its state with :func:`request_state`, given the
+        ``stalled_minutes`` of the rules this store was built with."""
         ...
 
     async def pending_numbers(self, tenant_id: str, identity_id: str, *, now: datetime
@@ -401,7 +404,8 @@ class AgentRequestStore(Protocol):
 
     async def begin(self, tenant_id: str, number: int, *, now: datetime
                     ) -> "Optional[AgentRequest]":
-        """``approved`` → ``executing``, once. ``None``: not yours to execute — run NOTHING."""
+        """``approved`` → ``executing``, once, and only while :func:`request_state` still says
+        ``approved``. ``None``: not yours to execute — run NOTHING."""
         ...
 
     async def finish(self, tenant_id: str, number: int, results: "Sequence[str]", *,
@@ -597,7 +601,7 @@ class InMemoryAgentRequestStore:
 __all__ = [
     "DECISION_REFUSALS", "ITEM_RESULTS", "MAX_REASON_CHARS", "PROPOSE_REFUSALS",
     "READ_NOT_EXECUTED", "READ_UNKNOWN", "RESULT_DONE", "RESULT_ERROR", "RESULT_NOT_RUN",
-    "STALLED_MIN", "STATUSES", "STATUS_APPROVED", "STATUS_CANCELLED", "STATUS_DONE",
+    "STATUSES", "STATUS_APPROVED", "STATUS_CANCELLED", "STATUS_DONE",
     "STATUS_EXECUTING", "STATUS_EXPIRED", "STATUS_FAILED", "STATUS_PENDING", "STATUS_REFUSED",
     "TRANSITIONS", "AgentRequest", "AgentRequestItem", "AgentRequestLimits", "AgentRequestRules",
     "AgentRequestStore", "DecisionOutcome", "InMemoryAgentRequestStore", "ProposeOutcome",

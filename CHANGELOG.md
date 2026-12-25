@@ -10,9 +10,10 @@
 - feat(door): `door.requests` — the queue where what an outside agent asked to do waits for the person
   who let it in. `AgentRequestStore` (the contract), `InMemoryAgentRequestStore`, and the pure rules a
   database store shares with it. `AgentRequestRules` takes the numbers: how long a request waits, how
-  much a plan holds and what a company may ask for in an hour have no default, and leaving one out is an
-  error at construction. The text cleaner, the host's own item codes and every word a person types or
-  reads are the host's; the module holds no logger.
+  much a plan holds, what a company may ask for in an hour and when a silent process counts as dead have
+  no default, and leaving one out is an error at construction. `request_state` asks for that last one
+  too, so what a reader is told and what `begin` does are one rule. The text cleaner, the host's own item
+  codes and every word a person types or reads are the host's; the module holds no logger.
 
 ## 0.1.3 — 2026-11-11
 

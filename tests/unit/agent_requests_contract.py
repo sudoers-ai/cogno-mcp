@@ -180,7 +180,8 @@ class AgentRequestsContract:
         await file(store)
         assert (await store.approve("acme", HOLDER, 1, now=T0 + 6 * HOUR - MIN)).ok
         late = T0 + 6 * HOUR
-        assert request_state(await store.get("acme", HOLDER, 2), late) == "expired"
+        assert request_state(await store.get("acme", HOLDER, 2), late,
+                             stalled_minutes=RULES.stalled_minutes) == "expired"
         assert (await store.approve("acme", HOLDER, 2, now=late)).refusal == "expired"
         assert (await store.refuse("acme", HOLDER, 2, now=late)).refusal == "expired"
         assert await store.cancel_open("acme", HOLDER, now=late) == []
@@ -254,6 +255,20 @@ class AgentRequestsContract:
                                      for n in (1, 2, 3, 4)))
         assert sorted(o.refusal for o in got) == ["", "", "hourly_limit", "hourly_limit"]
 
+    async def test_the_messages_ceiling_counts_this_companys_alone(self, store):
+        """Each company has the whole ceiling: what another one released in the hour is not in it."""
+        limits = AgentRequestLimits(requests_per_hour=9, sends_per_hour=2)
+        for tenant in ("beta", "acme", "gamma"):
+            await file(store, note(), note(), tenant=tenant)
+            await file(store, note(), tenant=tenant)
+            await file(store, note(), tenant=tenant, now=T0 + MIN)
+        for tenant in ("beta", "acme", "gamma"):
+            assert (await store.approve(tenant, HOLDER, 1, now=T0, limits=limits)).ok, tenant
+        for tenant in ("beta", "acme", "gamma"):
+            assert (await store.approve(tenant, HOLDER, 2, now=T0 + MIN, limits=limits)
+                    ).refusal == "hourly_limit", "the control: its own two do count"
+        assert (await store.approve("acme", HOLDER, 3, now=T0 + HOUR, limits=limits)).ok
+
     async def test_an_approval_with_no_ceiling_of_its_own_meets_the_queues(self, store):
         for _ in range(3):
             await file(store, note(), note())
@@ -292,10 +307,12 @@ class AgentRequestsContract:
         for n in (1, 2):
             await store.approve("acme", HOLDER, n, now=T0)
         await store.begin("acme", 1, now=T0)
-        later = T0 + 7 * MIN
+        window = RULES.stalled_minutes
+        later = T0 + window * MIN
         started, waiting = [await store.get("acme", HOLDER, n) for n in (1, 2)]
-        assert request_state(started, later, stalled_minutes=7) == "unknown"
-        assert request_state(waiting, later, stalled_minutes=7) == "not_executed"
+        assert request_state(started, later, stalled_minutes=window) == "unknown"
+        assert request_state(waiting, later, stalled_minutes=window) == "not_executed"
+        assert request_state(waiting, later - MIN, stalled_minutes=window) == "approved"
         assert await store.begin("acme", 1, now=later) is None
         assert await store.begin("acme", 2, now=later) is None
         assert await store.begin("acme", 2, now=later - MIN) is not None, "one minute earlier"

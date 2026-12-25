@@ -11,8 +11,8 @@ import pytest
 
 from cogno_mcp.door import requests as queue
 from cogno_mcp.door.requests import (
-    DECISION_REFUSALS, ITEM_RESULTS, MAX_REASON_CHARS, PROPOSE_REFUSALS, STALLED_MIN, STATUSES,
-    TRANSITIONS, AgentRequest, AgentRequestItem, AgentRequestLimits, AgentRequestRules,
+    DECISION_REFUSALS, ITEM_RESULTS, MAX_REASON_CHARS, PROPOSE_REFUSALS, STATUSES, TRANSITIONS,
+    AgentRequest, AgentRequestItem, AgentRequestLimits, AgentRequestRules,
     DecisionOutcome, InMemoryAgentRequestStore, clean_reason, request_state, settle)
 from tests.unit.agent_requests_contract import (
     DAY, FRIEND, HOLDER, HOUR, MIN, RULES, T0, UNSEEN, AgentRequestsContract, ask, change, file, note,
@@ -59,17 +59,37 @@ async def test_every_move_the_store_makes_is_in_the_table_of_transitions(start):
 async def test_the_words_a_reader_is_told_are_the_stored_ones_until_the_clock_overtakes_them():
     store = InMemoryAgentRequestStore(RULES)
     row = await file(store)
-    assert request_state(row, T0 + 6 * HOUR - MIN) == "pending"
+    assert request_state(row, T0 + 6 * HOUR - MIN, stalled_minutes=10) == "pending"
     for status, stamp, overdue in (("approved", "decided_at", "not_executed"),
                                    ("executing", "started_at", "unknown")):
         at = replace(row, status=status, **{stamp: T0})
-        late = T0 + STALLED_MIN * MIN
-        assert request_state(at, late - MIN) == status and request_state(at, late) == overdue
-        assert request_state(at, late, stalled_minutes=STALLED_MIN + 1) == status
-        assert request_state(replace(at, **{stamp: None}), late) == status, "no stamp, no verdict"
+        late = T0 + 10 * MIN
+        assert request_state(at, late - MIN, stalled_minutes=10) == status
+        assert request_state(at, late, stalled_minutes=10) == overdue
+        assert request_state(at, late, stalled_minutes=11) == status
+        assert request_state(replace(at, **{stamp: None}), late, stalled_minutes=10
+                             ) == status, "no stamp, no verdict"
         assert overdue not in STATUSES
     for final in ("done", "failed", "refused", "cancelled", "expired"):
-        assert request_state(replace(row, status=final), T0 + 9 * DAY) == final
+        assert request_state(replace(row, status=final), T0 + 9 * DAY, stalled_minutes=10) == final
+
+
+@pytest.mark.parametrize("window", [0, 1, 10, 30])
+async def test_what_a_reader_is_told_and_what_begin_does_are_one_rule(window):
+    """At every minute, whatever window the host chose: `approved` is told if and only if it would run."""
+    for minutes in range(0, 33):
+        store, now = InMemoryAgentRequestStore(replace(RULES, stalled_minutes=window)), T0 + minutes * MIN
+        await file(store)
+        waiting = (await store.approve("acme", HOLDER, 1, now=T0)).request
+        told = request_state(waiting, now, stalled_minutes=window)
+        assert told == ("approved" if minutes < window else "not_executed")
+        assert (await store.begin("acme", 1, now=now) is not None) == (told == "approved")
+
+
+async def test_a_reader_cannot_leave_the_window_out():
+    row = await file(InMemoryAgentRequestStore(RULES))
+    with pytest.raises(TypeError, match="stalled_minutes"):
+        request_state(row, T0)                                           # type: ignore[call-arg]
 
 
 async def test_the_retention_reads_the_present_when_no_clock_is_given():
@@ -85,7 +105,7 @@ def test_a_queue_is_not_built_without_the_limits_the_product_decides():
     """An absent ceiling must be an error, never a queue without that ceiling."""
     whole = {f.name: getattr(RULES, f.name) for f in fields(AgentRequestRules)}
     assert AgentRequestRules(**whole) == RULES
-    for name in ("validity_hours", "max_items", "max_people", "limits", "visible"):
+    for name in ("validity_hours", "max_items", "max_people", "limits", "visible", "stalled_minutes"):
         with pytest.raises(TypeError, match=name):
             AgentRequestRules(**{k: v for k, v in whole.items() if k != name})
     for name in ("requests_per_hour", "sends_per_hour"):
@@ -93,9 +113,8 @@ def test_a_queue_is_not_built_without_the_limits_the_product_decides():
         del both[name]
         with pytest.raises(TypeError, match=name):
             AgentRequestLimits(**both)
-    # the two that have a default are the ones `docs/DOOR.md` lists with one
-    assert (STALLED_MIN, MAX_REASON_CHARS) == (10, 200)
-    assert (RULES.stalled_minutes, RULES.max_reason_chars) != (STALLED_MIN, MAX_REASON_CHARS)
+    # the one that has a default is the one `docs/DOOR.md` lists with one
+    assert MAX_REASON_CHARS == 200 != RULES.max_reason_chars
 
 
 @pytest.mark.parametrize("wrong", [{"validity_hours": 0}, {"validity_hours": -1}, {"max_items": -1},

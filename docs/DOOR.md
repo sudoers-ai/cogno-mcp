@@ -45,7 +45,7 @@ opened = await open_packages([Stock()], call)        # in the order wired
   in from the link and never takes it from `params`; that is the host's to enforce, because the
   callable is the host's.
 - **`PackageAnswer`** separates what the agent reads (`text`) from what the trail keeps (`status`,
-  `action`, `detail`: names, ids and numbers). Its `repr` holds `text`: log the fields, not the object.
+  `action`, `detail`: names, ids and numbers). `text` is out of its `repr`.
 
 ## Requests — what the agent asked to do waits for the person
 
@@ -61,7 +61,7 @@ from cogno_mcp.door import (AgentRequestItem, AgentRequestLimits, AgentRequestRu
 store = InMemoryAgentRequestStore(AgentRequestRules(
     validity_hours=..., max_items=..., max_people=...,
     limits=AgentRequestLimits(requests_per_hour=..., sends_per_hour=...),
-    visible=my_visible_text))
+    stalled_minutes=..., visible=my_visible_text))
 
 asked = await store.propose(tenant_id="acme", identity_id="u-1", link_id="link-7", persona_id="P",
                             role="MANAGER", reason="...", now=now, items=[AgentRequestItem(
@@ -97,7 +97,7 @@ queue is built, never a queue without that limit.
 | messages to people in one plan | `max_people` | none | `too_many_people`, nothing is filed |
 | requests one **company** files in an hour | `limits.requests_per_hour` | none | `hourly_limit`, nothing is filed |
 | messages to people one **company** releases in an hour | `limits.sends_per_hour` | none | `hourly_limit`; the request stays `pending` |
-| a process that died | `stalled_minutes` | 10 | reads `not_executed` or `unknown`; it is never begun again |
+| a process that died | `stalled_minutes` | none | reads `not_executed` or `unknown`; it is never begun again |
 | the agent's own sentence | `max_reason_chars` | 200 | cut there |
 | age of a row | `prune_older_than(days)` | none | deleted; dry unless `dry_run=False` |
 
@@ -110,7 +110,8 @@ them from a stored configuration: a value nobody can read is the `default` you g
 - **One winner per step.** `approve` and `begin` each succeed once, whatever arrives together. They are
   two steps because they answer two questions after a crash: an approval nobody began is
   `not_executed` (nothing went out); an execution nobody finished is `unknown` (something may have), so
-  it is never run again.
+  it is never run again. A reader asks `request_state(request, now, stalled_minutes=…)` with the number
+  the queue was built with: what a person is told and what `begin` does are then the same rule.
 - **Whose.** Only the identity that generated the link reads or decides a request. To anybody else the
   number is `unknown`, the answer a number that does not exist gets. `role` is what it was when the agent
   asked: read the live role, and everything else that may have changed, before acting.

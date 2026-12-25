@@ -13,7 +13,7 @@ route; a package is given no other way in).
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 logger = logging.getLogger(__name__)
@@ -40,9 +40,10 @@ class DoorCall:
 @dataclass(frozen=True)
 class PackageAnswer:
     """What a package's tool answered. ``text`` goes to the agent; the rest is for the trail, which
-    holds names, ids and numbers and never a text of the company or of the agent."""
+    holds names, ids and numbers and never a text of the company or of the agent. ``text`` is out of
+    the ``repr``, so an answer that reaches a log line whole does not take it along."""
 
-    text: str
+    text: str = field(repr=False)
     is_error: bool = False
     status: int = 200
     #: The action the trail's row is filed under; blank → an ordinary read.
