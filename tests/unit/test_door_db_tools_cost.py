@@ -3,7 +3,8 @@
 A server writes some of what it reads more than once, and no clock is looked at while it does. The door
 counts those copies before it sends the statement (``_Reader.written_out``). Here random statements are
 made as TREES, by the grammar of PostgreSQL, and a small expander says over the tree, and not over the
-text, how much a server would write. The count of the door is never below it.
+text, how much a server would write, and how much it would hold of the values it makes when each number is as
+long as one can be. The count of the door is never below either.
 """
 
 from __future__ import annotations
@@ -36,14 +37,45 @@ class Piece(NamedTuple):
     shut: bool                  #: it ends by itself, so whatever follows takes the whole of it
     size: int                   #: with every copy written out
     made: int                   #: …and with what the planner writes again of each query
+    held: int = 0               #: the BYTES of the values it makes for one row, held until the row ends
 
 
-def value(text, size=None):
-    return Piece(text, VALUE, VALUE, True, size or len(text), size or len(text))
+class Query(NamedTuple):
+    """A SELECT: as above, and how many columns it gives."""
+
+    text: str
+    size: int
+    made: int
+    held: int
+    columns: int
 
 
-def inside(text, *parts, binds=VALUE, left=VALUE, shut=True):
-    return Piece(text, binds, left, shut, sum(each.size for each in parts), sum(each.made for each in parts))
+#: The longest number PostgreSQL has: 131,072 digits before the point and 16,383 after, four of them in two bytes;
+#: and that number as a text.
+NUMBER, TEXT = (131_072 + 16_383) // 2 + 8, 131_072 + 16_383 + 5
+#: Where nothing is made a number, the longest is one the agent writes, forty digits and an exponent of forty…
+WRITTEN = 80
+#: What a server keeps of one character of a statement, and of one of what is counted here.
+A_CHARACTER, MOST_BYTES = 133, 1_300
+#: What each call holds. A sum keeps four bytes for four digits, once for each sign, and then there is its result.
+CALLS = {"coalesce": 0, "greatest": 0, "nullif": 0, "round": NUMBER, "abs": NUMBER, "max": TEXT, "lower": TEXT,
+         "sum": 5 * NUMBER, "count": 0}
+#: A row of the answer is kept twice; and written as a text, in a buffer that doubles, that is copied once.
+ANSWER = 5 * TEXT
+
+
+def bytes_of(made, held, long, products):
+    """All that a server keeps for a statement. Each product of another doubles the digits."""
+    return made * A_CHARACTER + (held if long else held * min(WRITTEN * 2 ** products, TEXT) // TEXT)
+
+
+def value(text, size=None, held=0):
+    return Piece(text, VALUE, VALUE, True, size or len(text), size or len(text), held)
+
+
+def inside(text, *parts, binds=VALUE, left=VALUE, shut=True, held=0):
+    return Piece(text, binds, left, shut, sum(each.size for each in parts), sum(each.made for each in parts),
+                 held + sum(each.held for each in parts))
 
 
 def on_the_left(piece, binds):
@@ -60,7 +92,7 @@ def in_parentheses(piece):
 
 
 def times(piece, copies):
-    return piece._replace(size=piece.size * copies, made=piece.made * copies)
+    return piece._replace(size=piece.size * copies, made=piece.made * copies, held=piece.held * copies)
 
 
 class Writer:
@@ -70,6 +102,7 @@ class Writer:
         self.rng, self.named, self.merged = rng, 0, 0
         self.tables = {"orders": 5, "buyers": 2}        #: the columns of each, and of each WITH
         self.around: "list[tuple[str, int]]" = []       #: the aliases of the queries around
+        self.withs: "set[str]" = set()
 
     def atom(self):
         text = self.rng.choice(("id", "id", "1", "o.id", "'a'", "total", "null", "true", "77", "'abc def'",
@@ -92,8 +125,8 @@ class Writer:
         if room < 6 or not levels:
             return self.atom()
         kinds = [self.infix, self.infix, self.copied, self.copied, self.copied, self.rows, self.between,
-                 self.between, self.is_null, self.is_null, self.negated, self.case, self.call, self.cast,
-                 self.sum_of_many, self.query, self.in_query, self.exists]
+                 self.between, self.is_null, self.is_null, self.negated, self.case, self.call, self.call, self.cast,
+                 self.cast, self.sum_of_many, self.query, self.in_query, self.exists, self.like, self.to_char]
         return self.rng.choice(kinds)(room - 4, levels - 1)
 
     def infix(self, room, levels):
@@ -104,11 +137,22 @@ class Writer:
         left = in_parentheses(left) if binds in (IS, COMPARE) and left.binds == binds and not left.shut else left
         left, right = on_the_left(left, binds), on_the_right(self.expression(room // 2, levels), binds)
         return inside(f"{left.text} {sign} {right.text}", left, right, binds=binds, left=min(binds, left.left),
-                      shut=False)
+                      shut=False, held=NUMBER * (sign in "+-*/"))
 
     def sum_of_many(self, room, levels):
         parts = self.some(room, lambda _: self.atom())
-        return inside(" + ".join(each.text for each in parts), *parts, binds=ADD, left=ADD, shut=len(parts) == 1)
+        return inside(" + ".join(each.text for each in parts), *parts, binds=ADD, left=ADD, shut=len(parts) == 1,
+                      held=NUMBER * (len(parts) - 1))
+
+    def like(self, room, levels):
+        left = on_the_left(self.expression(room, levels), ADD)
+        word = self.rng.choice(("like", "ilike", "not ilike"))
+        return inside(f"{left.text} {word} 'a%'", left, value("'a%'"), binds=IN, left=min(IN, left.left),
+                      held=TEXT * ("ilike" in word))
+
+    def to_char(self, room, levels):
+        operand = self.expression(room, levels)
+        return inside(f"to_char({operand.text}, 'FM999.99')", operand, held=NUMBER + TEXT)
 
     def _in(self, left, room, item):
         left = on_the_left(left, ADD)
@@ -143,7 +187,8 @@ class Writer:
     def negated(self, room, levels):
         word, binds = self.rng.choice((("not", NOT), ("-", MINUS)))
         operand = on_the_right(self.expression(room, levels), binds)
-        return inside(f"{word} {operand.text}", operand, binds=binds, left=binds, shut=False)
+        return inside(f"{word} {operand.text}", operand, binds=binds, left=binds, shut=False,
+                      held=NUMBER * (word == "-"))
 
     def case(self, room, levels):
         base, other = self.expression(room // 5, levels), self.expression(room // 5, levels)
@@ -151,27 +196,31 @@ class Writer:
         text = " ".join(f"when {each.text} then 1" for each in whens) + f" else {other.text} end"
         if self.rng.random() < .5:
             return inside(f"case {text}", *whens, other)
-        return inside(f"case {base.text} {text}", times(base, len(whens)), *whens, other)
+        written = times(base, len(whens))._replace(held=base.held)      # written in each, and worked out once
+        return inside(f"case {base.text} {text}", written, *whens, other)
 
     def call(self, room, levels):
-        name = self.rng.choice(("coalesce", "greatest", "round", "max", "nullif"))
+        name = self.rng.choice(sorted(CALLS))
         parts = [self.expression(room // 2, levels) for _ in range(self.rng.randint(1, 2))]
-        return inside(f"{name}({', '.join(each.text for each in parts)})", *parts)
+        return inside(f"{name}({', '.join(each.text for each in parts)})", *parts, held=CALLS[name])
 
     def cast(self, room, levels):
+        """From or to a text, a number is written as one for the way, and as another; and a text is then cut."""
         operand = self.expression(room, levels)
+        to, held = self.rng.choice((("int", 0), ("int", 0), ("text", 3 * TEXT), ("numeric", TEXT + NUMBER),
+                                    ("numeric (9, 2)", TEXT + 2 * NUMBER)))
         if self.rng.random() < .3:
-            return inside(f"cast({operand.text} as int)", operand)
+            return inside(f"cast({operand.text} as {to})", operand, held=held)
         operand = on_the_left(operand, CAST)
-        return inside(f"{operand.text}::int", operand, binds=CAST, left=min(CAST, operand.left))
+        return inside(f"{operand.text}::{to}", operand, binds=CAST, left=min(CAST, operand.left), held=held)
 
     def query(self, room, levels):
-        text, size, made, _ = self.select(room, levels)
-        return Piece(f"({text})", VALUE, VALUE, True, size, made + size)        # it is copied to be planned
+        text, size, made, held, _ = self.select(room, levels)
+        return Piece(f"({text})", VALUE, VALUE, True, size, made + size, held)      # it is copied to be planned
 
     def exists(self, room, levels):
-        text, size, made, _ = self.select(room, levels)
-        return Piece(f"exists ({text})", VALUE, VALUE, True, size, size + 2 * made)     # and planned in two ways
+        text, size, made, held, _ = self.select(room, levels)
+        return Piece(f"exists ({text})", VALUE, VALUE, True, size, size + 2 * made, held)   # and planned in two ways
 
     def in_query(self, room, levels):
         left, query = on_the_left(self.expression(room // 2, levels), ADD), self.query(room // 2, levels)
@@ -182,19 +231,22 @@ class Writer:
         return f"s{self.named}"
 
     def source(self, room, levels):
-        """One table of a FROM: its text, its alias, its columns, and the size of the query it may be."""
+        """One table of a FROM: its text, its alias, its columns, the size of the query it may be, what that
+        holds, and how many of its columns a query gives."""
         name = self.alias()
         if room > 40 and levels and self.rng.random() < .4:
-            text, size, made, columns = self.select(room, levels - 1)
-            return f"({text}) {self.rng.choice(('', 'as '))}{name}", name, columns, size, made + size
+            text, size, made, held, columns = self.select(room, levels - 1)
+            return f"({text}) {self.rng.choice(('', 'as '))}{name}", name, columns, size, made + size, held, columns
+        if self.rng.random() < .1:
+            return f"{self.rng.choice(('current_date', 'current_timestamp'))} {name}", name, 1, 0, 0, 0, 0
         table = self.rng.choice(sorted(self.tables))
-        return f"{table} {name}", name, self.tables[table], 0, 0
+        return f"{table} {name}", name, self.tables[table], 0, 0, 0, self.tables[table] * (table in self.withs)
 
     def tables_of(self, room, levels):
         """A FROM: every table is written with its columns, and every JOIN with those of both its sides."""
         many = self.rng.choice((1, 1, 2, 3, room // 30 + 1))
         sources = [self.source(room // many, levels) for _ in range(many)]
-        text, _, width, size, made = sources[0]
+        text, _, width, size, made, held, given = sources[0]
         written, full = width, self.rng.random() < .2
         for each in sources[1:]:
             sign = " full join {} using (id)" if full else self.rng.choice((
@@ -202,24 +254,28 @@ class Writer:
             text = text + sign.format(each[0])
             width += each[2]
             written += each[2] + (0 if sign.startswith(",") else width)
-            size, made = size + each[3], made + each[4]
+            size, made, given = size + each[3], made + each[4], given + each[6]
+            held += each[5] + given * TEXT                  # one side of a join is kept, or sorted
         if self.rng.random() < .2 and "," not in text:
             text = f"({text})"
-        return text, [each[1:3] for each in sources], width, size + written, made + written, full * (many - 1)
+        return (text, [each[1:3] for each in sources], width, size + written, made + written, held, given,
+                full * (many - 1))
 
     def select(self, room, levels):
         """A query, its size, what is made of it, and how many columns it gives."""
-        tables, before, size, made = dict(self.tables), "", 0, 0
+        tables, before, size, made, held = dict(self.tables), "", 0, 0, 0
         if room > 100 and levels and self.rng.random() < .3:
             for _ in range(self.rng.randint(1, 4)):
                 room = room * 2 // 3
-                text, its_size, its_made, columns = self.select(room // 2, levels - 1)
+                text, its_size, its_made, its_held, columns = self.select(room // 2, levels - 1)
                 name = self.alias()
                 before += f"{', ' if before else 'with '}{name} as ({text})"
                 self.tables[name] = columns
-                size, made = size + its_size, made + its_made + its_size
-        source, aliases, width, its_size, its_made, merged = self.tables_of(room // 3, levels - 1 if levels else 0)
-        size, made = size + its_size, made + its_made
+                self.withs.add(name)
+                size, made, held = size + its_size, made + its_made + its_size, held + its_held
+        source, aliases, width, its_size, its_made, its_held, given, merged = self.tables_of(
+            room // 3, levels - 1 if levels else 0)
+        size, made, held = size + its_size, made + its_made, held + its_held
         outer, self.merged = self.merged, merged
         self.around.append(self.rng.choice(aliases))
         items, columns = [self.expression(room // 3, levels)], 1
@@ -228,24 +284,31 @@ class Writer:
             items.append(value(star if star == "*" else f"{star}.*", max(stands_for, 1)))
             columns += stands_for
         windows = self.rng.choice((0, 0, 0, 1, 5))
-        items += [value(f"count(*) over (order by id + {at})", 2) for at in range(windows)]
+        items += [value(f"count(*) over (order by id + {at})", 2, held=NUMBER) for at in range(windows)]
         columns += windows
+        held += (columns + 1 + given + windows) * TEXT * max(windows, 1)     # with what each one sorts by
         items.append(value("1", max(columns * windows, 1)))         # each window hands on all the columns
         self.rng.shuffle(items)
         parts, where = [*items, self.expression(room // 3, levels)], self.rng.random() < .7
         text = f"{before} select {', '.join(each.text for each in items)} from {source} "
         text += f"where {parts[-1].text}" if where else f"union all select {parts[-1].text} from buyers {self.alias()}"
+        keys = self.rng.choice((0, 0, 0, 1, 1, 6)) if where else 0
+        if keys:
+            by = self.rng.choice(("group by", "order by"))
+            text += f" {by} {', '.join(f'id + {at}' for at in range(keys))}"
+            held += keys * (NUMBER + TEXT)
         self.around.pop()
         self.tables, self.merged = tables, outer
-        return (text.strip(), size + sum(each.size for each in parts), made + sum(each.made for each in parts),
-                min(columns + 1, db_tools._MOST_COLUMNS))
+        return Query(text.strip(), size + sum(each.size for each in parts), made + sum(each.made for each in parts),
+                     held + sum(each.held for each in parts), min(columns + 1, db_tools._MOST_COLUMNS))
 
 
 def statement(rng):
-    """One, and what a server makes of it. Half are short, and one in four is as long as it may be."""
-    room = rng.choice((60, 200, 900, 7000))
-    text, _, made, _ = Writer(rng).select(room, 9)
-    return text, made
+    """One, what a server makes of it, and the bytes of all of it. Half are short, and one in four is as long as
+    it may be."""
+    text, _, made, held, columns = Writer(rng).select(rng.choice((60, 200, 900, 7000)), 9)
+    products = text.count(" * ") + text.count(" / ")
+    return text, made, bytes_of(made, held + columns * ANSWER, "numeric" in text, products)
 
 
 def counted(sql, bounds=WIDE):
@@ -263,12 +326,12 @@ def campaign(seed, how_many):
     closest the count of the door came to what a server builds."""
     rng, passed, refused, large, closest = random.Random(seed), 0, 0, 0, math.inf
     for _ in range(how_many):
-        sql, made = statement(rng)
+        sql, made, held = statement(rng)
         size, code = counted(sql)
         if code == "too_long":
             continue
         assert code in (None, "too_many"), (code, sql[:300])
-        assert size >= made, sql[:600]
+        assert size >= made and size * MOST_BYTES >= held, sql[:600]
         closest = min(closest, size / made)
         large += made > db_tools._MAX_WRITTEN_OUT
         refused += code is not None
@@ -284,8 +347,116 @@ def test_what_a_server_builds_is_never_more_than_the_door_counted(monkeypatch):
     monkeypatch.setattr(db_tools, "_MAX_JOINS", 10_000)
     monkeypatch.setattr(db_tools, "_MAX_CONDITIONS", 10_000)
     passed, refused, large, closest = campaign(20310102, 1500)
-    assert passed > 800 and refused >= large > 20, "both sides of the bound were looked at"
+    assert passed > 700 and refused >= large > 20, "both sides of the bound were looked at"
     assert closest < 2, "the count is near what is built and no blind ceiling"
+
+
+#: A long number, out of a table: eight characters in the middle of a hash.
+LONG = "with w as (select substr(note, 3, 8)::numeric x from orders) "
+
+
+def some(rng, most):
+    """A number between 1 and ``most``, as often in the units as in the thousands."""
+    return max(1, int(math.exp(rng.uniform(0, math.log(most)))))
+
+
+def shape(rng):
+    """One of the shapes that build most, of a random size: its kind, its text, the bytes of it, and the code it has
+    to have, if it is one that no size lets through."""
+    kind = rng.choice(("signs", "columns", "steps", "calls", "windows", "keys", "products", "copied query", "joins", "dates",
+                       "nots", "not not", "a number in quotes", "a row as a text", "a text", "a format"))
+    many, times_ = some(rng, 1200), some(rng, 300)
+    copies = ", ".join(["(1, 1)"] * times_)
+    if kind == "signs":
+        sign, held = rng.choice((("- ", NUMBER), ("+ ", NUMBER), ("1 + ", NUMBER), ("1 - ", NUMBER)))
+        copied = rng.choice((f"({sign * many}x, 1) in ({copies})", f"({sign * many}x) between 1 and 2"))
+        times_ = times_ if "in (" in copied else 2
+        return kind, f"{LONG}select {copied} from w", many * times_ * held + ANSWER, None
+    if kind == "columns":
+        sql = rng.choice(("select {} from w", "select {} from w order by 1", "select 1, {} from w a", "select {} from w limit 9"))
+        return kind, LONG + sql.format(", ".join(["x"] * many)), many * (TEXT + ANSWER), None
+    if kind == "steps":
+        steps = some(rng, 30)
+        sql = f"select {', '.join(['x'] * many)} from w"
+        if rng.random() < .5:
+            for at in range(steps):
+                sql = f"select {'*' if rng.random() < .8 else 's.*'} from ({sql}) s"
+        else:
+            withs = [f"w{at} as (select * from {f'w{at - 1}' if at else 'v'})" for at in range(steps)]
+            sql = f"with v as ({LONG}{sql}), {', '.join(withs)} select 1 from w{steps - 1}"
+        return kind, (sql if "with v" in sql else LONG + sql), many * steps * TEXT, None
+    if kind == "calls":
+        what, held = rng.choice((("sum(x order by {})", 5 * NUMBER), ("max(x::text order by {})", 4 * TEXT), ("round(x, {})", NUMBER),
+                                 ("lower(x::text) <> '{}'", 4 * TEXT), ("x::text ilike '{}'", 4 * TEXT), ("abs(x + {})", 2 * NUMBER),
+                                 ("x::text::numeric + {}", 4 * TEXT + 2 * NUMBER), ("to_char(x, '{}')", NUMBER + TEXT),
+                                 ("cast(x as numeric(9, {}))", NUMBER), ("substr(x::text, {})", 4 * TEXT)))
+        return (kind, f"{LONG}select {' = '.join(what.format(at) for at in range(many))} from w", many * held + ANSWER, None)
+    if kind == "windows":
+        by = rng.choice(("order", "partition"))
+        said = " = ".join(f"count(*) over ({by} by x + {at})" for at in range(many))
+        return kind, f"{LONG}select {said} from w", many * NUMBER + many * many * NUMBER, None
+    if kind == "keys":
+        sql = rng.choice(("select 1 from w order by {}", "select 1 from w group by {}", "select distinct on ({}) 1 from w",
+                          "select 1 from w group by ({})", "select sum(id order by {}) from w"))
+        return kind, LONG + sql.format(", ".join(f"x + {at}" for at in range(many))), many * 2 * NUMBER, None
+    if kind == "products":
+        steps = some(rng, 30)
+        withs = [f"w{at + 1} as (select x * x x from w{at})" for at in range(steps)]
+        sql = f"with w0 as (select {'9' * 40} x from orders), {', '.join(withs)} select {', '.join(['x'] * many)} from w{steps}"
+        return kind, sql, bytes_of(0, many * (TEXT + ANSWER), False, steps), None
+    if kind == "copied query":
+        inner = f"(select count({', '.join(['x'] * 1)}) from w group by {', '.join(['x'] * many)})"
+        return kind, f"{LONG}select ({inner}, 1) in ({copies}) from w", many * times_ * NUMBER, None
+    if kind == "joins":
+        joins, sign = some(rng, 60), rng.choice(("left join", "right join"))
+        on = " or ".join(["b0.id = b1.id"] * some(rng, 900))
+        length = len(on.replace(" ", ""))
+        return kind, nested_joins(joins, on, sign), joins * (joins + 1) // 2 * length * 2 * A_CHARACTER, None
+    if kind == "dates":
+        return kind, f"select * from orders{', current_date a' * many}", many * many * 100, None
+    if kind == "nots":
+        nots = some(rng, 100)
+        return kind, f"select {'not (' * nots}{'id = 1 or ' * many}true{')' * nots} from orders", nots * many * 150, None
+    if kind == "not not":
+        return kind, f"select {'not ' * (many + 1)}({'id = 1 or ' * times_}true) from orders", 0, "conditions"
+    if kind == "a number in quotes":
+        number = f"'{rng.choice(('1', '.5', '7.'))}{rng.choice('eE')}{rng.choice(('', '+', '-'))}{rng.randint(41, 131000)}'"
+        x = rng.choice((f"{number}::numeric + 1", f"cast({number} as numeric)", f"total + {number}", f"coalesce(total, {number})"))
+        return kind, f"with w as (select {x} x from orders) select ({'- ' * many}x, 1) in ({copies}) from w", 0, "number"
+    if kind == "a row as a text":
+        row = f"({', '.join(['x'] * (many + 1))})"
+        return kind, LONG + rng.choice(("select {}::text from w", "select cast({} as text) from w", "select count({}) from w",
+                                        "select 1 from w order by {}")).format(row), 0, "row"
+    if kind == "a text":
+        return kind, f"select '{'x' * (2000 + many)}' from orders", 0, "text"
+    return kind, f"select to_char({rng.choice(('id', 'now()'))}, x::text) from orders", 0, "pattern"
+
+
+def shapes(seed, how_many):
+    """The largest that is let through of each kind, in bytes; and how many were, and were not."""
+    rng, bounds = random.Random(seed), QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
+    largest, passed, refused = {}, {}, {}
+    for _ in range(how_many):
+        kind, sql, held, code = shape(rng)
+        size, said = counted(sql, bounds)
+        if said == "too_long":
+            continue
+        assert code is None or said == code, (kind, said, sql[:300])
+        if said is None:
+            assert size * MOST_BYTES >= held, (kind, size, held, sql[:300])
+            largest[kind] = max(held, largest.get(kind, 0))
+        for each, those in ((said is None, passed), (said is not None, refused)):
+            those[kind] = those.get(kind, 0) + each
+    return largest, passed, refused
+
+
+def test_the_shapes_that_build_most_are_bounded_by_what_the_door_counts():
+    largest, passed, refused = shapes(20310102, 1500)
+    assert max(largest.values()) <= 127_000_000, largest
+    for kind in passed:
+        assert refused[kind] and bool(passed[kind]) is (kind in largest), kind
+    never = {"not not", "a number in quotes", "a row as a text", "a text", "a format"}
+    assert set(passed) - set(largest) == never and all(passed[kind] > 5 for kind in largest)
 
 
 # ───────────────────────────── EXISTS, which is planned twice ─────────────────────────────
@@ -706,7 +877,7 @@ def self_long(work):
     return len(work.replace(" ", "")) - 2
 
 
-@pytest.mark.parametrize("long, short", [(FROM_A_TEXT, NO_NUMBER), (squares(8), squares(7))], ids=["cast", "products"])
+@pytest.mark.parametrize("long, short", [(FROM_A_TEXT, NO_NUMBER), (squares(4), squares(3))], ids=["cast", "products"])
 def test_each_column_that_can_hold_a_long_number_is_counted(long, short):
     """Two characters and a comma: one more copy in the row, and one more in each step that carries it."""
     bounds = QueryLimits(**{**vars(WIDE), "max_statement_chars": 100_000})
@@ -719,6 +890,10 @@ def test_each_column_that_can_hold_a_long_number_is_counted(long, short):
         assert counted(long + columns(30), bounds)[1] is None, steps
         assert counted(long + columns(800), bounds)[1] == "too_many", steps
         assert counted(short + columns(800), bounds)[1] is None, "CONTROL: numbers as short as they are written"
+    query = "(select count(*) over (order by x, x, x) from w)"
+    copied = [counted(f"{each} select ({query}, 1) in ({pairs(60)}) from w")[1] for each in (long, short)]
+    assert copied == ["too_many", None], "and it is copied with the query it is in"
+    assert counted(f"{long} select {query} between {' + '.join([query] * 9)} and 1 from w")[1] is None
     stars = long + "select a.* from w a, w b, w c, w d, w e"
     assert counted(stars.replace("a.*", ", ".join(["*"] * 40)), bounds)[1] == "too_many"
 

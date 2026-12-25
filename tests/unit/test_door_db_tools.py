@@ -667,6 +667,8 @@ def test_reading_costs_what_the_statement_is_long():
     for sql in ("select " + "case when " * 9000 + "id from orders", "select (" + "case " * 19000 + ") from orders",
                 "select " + "(" * 99 + "1" + ")" * 99 + "+ 1" * 500 + ", 1" * 900 + " from orders",
                 "select id in (1" + ", 1" * 9000 + ") from orders",
+                *("select id from orders where note in (" + ", ".join(["'" + each * 1000 + "'"] * 45) + ")"
+                  for each in ("  ", "1_", "0e", "1e", "0x", 'e"', "._")),
                 "select " + "id in (1) and " * 999 + "true from orders"):
         assert asked(sql, **bounds)
     assert time.process_time() - began < 5

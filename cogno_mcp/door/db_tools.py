@@ -317,8 +317,7 @@ _MAX_DIGITS = 40
 #: server copies whole each time it is used: ``'1e130000'::numeric`` is a hundred and thirty thousand digits.
 _MAX_TEXT = 2_000
 #: What a database reads as a number when a text is given where one is due, with a cast or without.
-_NUMBER = re.compile(r"\s*[-+]?(?P<digits>0[xob][0-9a-f_]+|[0-9_]*(?:\.[0-9_]*)?)(?:e[-+]?(?P<power>[0-9_]+))?\s*",
-                     re.I)
+_NUMBER = re.compile(r"[-+]?(?P<digits>0[xob][0-9a-f_]+|[0-9_]*(?:\.[0-9_]*)?)(?:e[-+]?(?P<power>[0-9_]+))?", re.I)
 #: A format of TO_CHAR that may write a digit, an E and a digit, as ``9"e"99999`` does: something that is no
 #: space, no sign of punctuation and no letter in quotes (``~``, see ``_Reader._format``) on both sides of it.
 _WRITES_EXPONENT = re.compile(r"[^~\s,;:/()e]e[-+]?[^~\s,;:/()e]", re.I)
@@ -357,9 +356,9 @@ _COSTS: "Mapping[str, int]" = MappingProxyType({
     "+": 100, "-": 100, "::": 100, "cast": 100, "coalesce": 100, "nullif": 100, "greatest": 100, "least": 100,
     "ilike": 300, **{name: 300 for name in FUNCTIONS - {"stddev", "variance"}}})
 _CAST_COSTS: "Mapping[str, int]" = MappingProxyType({"text": 300, "numeric": 200})
-#: From how many products on a number may be long: each one of another doubles the digits, and seven make five
-#: thousand out of forty.
-_PRODUCTS = 8
+#: From how many products on a number may be long: each one of another doubles the digits, and three make some
+#: six hundred out of the eighty that a number with an exponent stands for.
+_PRODUCTS = 4
 #: What each column costs then, for each step that holds it, and each column of the answer besides: that row is
 #: kept twice, and measured as a text.
 _CELL, _ANSWER_CELL = 150, 700
@@ -400,6 +399,8 @@ class _Level:
     #: The characters, with the copies written out, of the operand being read…
     operand: int = 0
     built: int = 0              #: …and of the level before it.
+    cells: int = 0              #: In the same two, the columns that would hold a long number, one for each…
+    kept: int = 0               #: …step that carries it: a query is copied with the operand it is in.
     #: Of the FROM being read: its tables, their aliases, and the columns they have in all.
     names: "set[str]" = field(default_factory=set)
     width: int = 0
@@ -430,7 +431,7 @@ class _Reader:
         self._limits = limits
         self._widths = {table.name: len(table.columns) for table in tables}     # and each WITH, as it ends
         self._withs: "set[str]" = set()
-        self._cells = self._products = 0        # what a long number would be held in; what makes one
+        self._products = 0
         self.out: "list[str]" = []
         self.tables: "set[str]" = set()         # every name that stood where a table's does
         self._levels = [_Level("statement")]
@@ -481,7 +482,7 @@ class _Reader:
             raise QueryRefused("number")
         self._selected(whole := self._levels[0])            # what is in a CASE nobody ended is no statement
         long = self._to_numeric or self._products >= _PRODUCTS
-        whole.built += (self._cells * _CELL + whole.columns * _ANSWER_CELL) * long
+        whole.built += ((whole.kept + whole.cells) * _CELL + whole.columns * _ANSWER_CELL) * long
         # a column FULL JOIN … USING merges is written as one of each table, wherever it is named
         self.written_out = (whole.built + whole.operand) * (1 + self._full)
         if self.written_out > _MAX_WRITTEN_OUT:
@@ -502,9 +503,14 @@ class _Reader:
         if level.clause == "from" and level.condition:
             level.on += length
 
+    def _copy(self, level: _Level, times: int) -> None:
+        self._add(level, level.operand * (times - 1))
+        level.cells *= times
+
     def _new_operand(self, level: _Level) -> None:
         level.built += level.operand
-        level.copies = level.operand = 0
+        level.kept += level.cells
+        level.copies = level.operand = level.cells = 0
 
     def _selected(self, level: _Level) -> None:
         """A SELECT ends here, and its FROM is known: what its stars stand for and its steps carry. A star
@@ -513,7 +519,7 @@ class _Reader:
             level.width if star in level.names or not star else _MOST_COLUMNS for star in level.stars)
         level.built += (columns + level.width) * max(level.steps, 1) * level.depth + level.on * level.outer
         level.columns = max(level.columns, min(columns, _MOST_COLUMNS))
-        self._cells += (min(columns, _MOST_COLUMNS) + level.given + level.keys) * max(level.steps, 1)
+        level.kept += (min(columns, _MOST_COLUMNS) + level.given + level.keys) * max(level.steps, 1)
         level.items, level.width, level.steps, level.names, level.stars = 1, 0, 0, set(), []
         level.given = level.keys = level.on = level.outer = 0
 
@@ -526,7 +532,7 @@ class _Reader:
             raise QueryRefused("text")
         compared = after != "::" and (self._before in _COMPARES or self._before in ("like", "ilike")
                                       or self._levels[-1].kind == "in")
-        number = _NUMBER.fullmatch(text)
+        number = _NUMBER.fullmatch(text.strip())
         if number is not None and number["digits"].strip("._"):
             power = (number["power"] or "").replace("_", "")
             if int(power or 0) > _MAX_DIGITS or (
@@ -638,8 +644,9 @@ class _Reader:
         if parent.naming and level.kind == "list" and level.opener != "using":  # a call, where a table stands
             parent.width, parent.steps, parent.given = parent.width + 1, parent.steps + 1, parent.given + 1
         if level.kind == "in":
-            self._add(parent, parent.operand * (level.items - 1))
+            self._copy(parent, level.items)
         self._add(parent, (level.built + level.operand) * (2 if level.opener == "exists" else 1))
+        parent.cells += level.kept + level.cells
         return level
 
     def _star(self, level: _Level, after: str) -> None:
@@ -734,7 +741,7 @@ class _Reader:
             level.deepest = max(level.deepest, level.copies)
             if word == "between":
                 level.between = True
-                self._add(level, level.operand)
+                self._copy(level, 2)
         elif word == "and" and level.between:
             level.between = False
         elif word in _NEW_OPERAND:
