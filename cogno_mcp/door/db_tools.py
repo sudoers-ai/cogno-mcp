@@ -20,8 +20,9 @@ receives is this module's text.
   in any schema or belongs to a superuser runs nothing.
 * **It is bounded.** Time, rows, bytes, how long, how large and how nested a statement is and how many
   run at once are :class:`QueryLimits`, and none has a default. Rows and bytes are cut IN the
-  database, no text, row or plan the agent can write doubles at each step, and what a server copies
-  before it looks at a clock is counted here, before the statement is sent.
+  database, no text or expression the agent can write doubles at each step, and what a server copies
+  before it looks at a clock (the left side of an ``IN``, a sub-query, the columns of a ``*``) is counted
+  here, before the statement is sent.
 * **The caller is answered on the clock.** When it ends, or when the call is cancelled, the answer
   does not wait for the driver or for the server: the statement is abandoned, its place is given to
   the next one, and its connection is closed.
@@ -315,6 +316,8 @@ _MAX_EXISTS = 2
 #: (``_Reader.written_out``). A copy costs a server some hundred bytes a character, so this is some ten
 #: megabytes. It is the ceiling of ``max_statement_chars``: a statement that copies nothing always fits.
 _MAX_WRITTEN_OUT = _CEILINGS["max_statement_chars"]
+#: The most columns PostgreSQL gives one query.
+_MOST_COLUMNS = 1_664
 #: What each of these adds to that length. A server multiplies and divides every digit of a number by every
 #: digit of the other, a deviation squares each number and takes a root, and a clock is looked at only
 #: between two of them; ``'1e60000'::numeric + 1`` has sixty thousand digits. So: a hundred in a statement.
@@ -325,7 +328,8 @@ _DIGIT_BY_DIGIT: "Mapping[str, int]" = MappingProxyType({
 def _in_quotes(tokens: "list[tuple[str, str]]") -> bool:
     """Do ``tokens`` begin with a text the agent wrote, alone or as all that LOWER or UPPER is given?"""
     (kind, text), (_, opening), (given, _), (_, closing) = (tokens + [("", "")] * 4)[:4]
-    return kind == "string" or (text in ("lower", "upper") and (opening, given, closing) == ("(", "string", ")"))
+    return kind == "string" or (
+        text in ("lower", "upper") and (opening, given, closing) == ("(", "string", ")"))
 
 
 @dataclass
@@ -335,6 +339,7 @@ class _Level:
     kind: str                   #: statement, query, tables, list, in, group or case
     opener: str = ""            #: what stood before the parenthesis
     clause: str = ""            #: with, select or from while in one; "" anywhere else
+    cte: str = ""               #: in a WITH: the last name it gave
     condition: bool = False     #: in a FROM: after an ON, where names are columns again
     query: bool = False
     offset: bool = False        #: the query says its own OFFSET
@@ -345,11 +350,17 @@ class _Level:
     copies: int = 0
     deepest: int = 0            #: …and in this whole level.
     between: bool = False       #: a BETWEEN waits for the AND of its own
-    items: int = 1              #: what the commas of this level separate
+    items: int = 1              #: what the commas of a list, or of a select list, separate
     depth: int = 1              #: the queries around: a planner copies each one whole before it reads it
     #: The characters, with the copies written out, of the operand being read…
     operand: int = 0
     built: int = 0              #: …and of the level before it.
+    #: Of the FROM being read: its tables, their aliases, and the columns they have in all.
+    names: "set[str]" = field(default_factory=set)
+    width: int = 0
+    steps: int = 0              #: the tables and the windows: a plan has a step for each…
+    stars: "list[str]" = field(default_factory=list)    #: …and this is whose columns its ``*`` stand for
+    columns: int = 0            #: the most columns a query of this level gives
 
     @property
     def naming(self) -> bool:
@@ -361,19 +372,21 @@ class _Reader:
     """The statement in this module's words. One pass; each token is looked at once.
 
     ``written_out`` is what the server has to build before it runs anything, in characters: every one the
-    agent wrote, once for each query around it and once more for each copy of the operand it is in."""
+    agent wrote, once for each query around it and once more for each copy of the operand it is in, and one
+    for each column a ``*`` stands for or a join or a window carries."""
 
     def __init__(self, tables: "Sequence[ReadableTable]", limits: QueryLimits) -> None:
         self._listed = frozenset(name for table in tables for name in (table.name, *table.columns))
         self._limits = limits
+        self._widths = {table.name: len(table.columns) for table in tables}     # and each WITH, as it ends
         self.out: "list[str]" = []
         self.tables: "set[str]" = set()         # every name that stood where a table's does
         self._levels = [_Level("statement")]
-        self._open = self._terms = self._exists = 0
+        self._open = self._terms = self._exists = self._full = 0
         self._before = self._before_that = ""
         self._ended = False                     # did a value, or a table, end just before?
         self._type_next = False
-        self._item = ""                         # what stood before the last name
+        self._item = self._named = ""           # what stood before the last name, and the name
         self.written_out = 0
 
     def read(self, tokens: "list[tuple[str, str]]") -> str:
@@ -403,7 +416,11 @@ class _Reader:
             raise QueryRefused("type")
         if self._open:
             raise QueryRefused("parentheses")
-        self.written_out = sum(level.built + level.operand for level in self._levels)
+        while len(self._levels) > 1:                        # a CASE that was never ended
+            self._leave()
+        self._selected(whole := self._levels[0])
+        # a column FULL JOIN … USING merges is written as one of each table, wherever it is named
+        self.written_out = (whole.built + whole.operand) * (1 + self._full)
         if self.written_out > _MAX_WRITTEN_OUT:
             raise QueryRefused("too_many")
         return " ".join(self.out)
@@ -421,6 +438,15 @@ class _Reader:
         level.built += level.operand
         level.copies = level.operand = 0
 
+    def _selected(self, level: _Level) -> None:
+        """A SELECT ends here, and its FROM is known: what its stars stand for and its steps carry. A star
+        of a table that is not in its FROM is one of a query around it."""
+        columns = level.items - len(level.stars) + sum(
+            level.width if star in level.names or not star else _MOST_COLUMNS for star in level.stars)
+        level.built += (columns + level.width) * max(level.steps, 1) * level.depth
+        level.columns = max(level.columns, min(columns, _MOST_COLUMNS))
+        level.items, level.width, level.steps, level.names, level.stars = 1, 0, 0, set(), []
+
     # — signs
 
     def _sign(self, text: str, after: str) -> None:
@@ -435,15 +461,17 @@ class _Reader:
                 raise QueryRefused("function")
             self._new_operand(level)
             level.condition = False
-            level.items += 1
+            level.items += level.kind == "in" or level.clause == "select"
             if level.kind == "group" and not level.query:
                 level.row = True
         elif text == "." and self._before != _A_NAME:
             self._item = ""
-        elif text == "*":
-            self._star(level, after)
+        elif text == "*" and self._before != "(":           # ``count(*)``
+            self._count()
         if text in _DIGIT_BY_DIGIT and self._ended and after not in (",", "from", ")"):     # …or it is a star
             level.operand += _DIGIT_BY_DIGIT[text]
+        elif text == "*":
+            self._star(level, after)
         self._write("%%" if text == "%" else text, text)
         self._type_next = text == "::"
 
@@ -495,14 +523,26 @@ class _Reader:
         parent = self._levels[-1]
         parent.copies = max(parent.copies, level.deepest)
         parent.deepest = max(parent.deepest, level.deepest)
+        if level.query:
+            self._selected(level)
+            parent.columns = max(parent.columns, level.columns)
+            level.width, level.steps = level.columns, 1
+        if level.opener == "as" and parent.clause == "with":
+            self._widths[parent.cte] = max(level.width, self._widths.get(parent.cte, 0))
+        elif parent.naming or not level.query:
+            parent.width += level.width
+            parent.steps += level.steps
+            parent.names |= level.names
+        if parent.naming and level.kind == "list" and level.opener != "using":  # a call, where a table stands
+            parent.width, parent.steps = parent.width + 1, parent.steps + 1
         if level.kind == "in":
             parent.operand *= level.items
         parent.operand += (level.built + level.operand) * (2 if level.opener == "exists" else 1)
         return level
 
     def _star(self, level: _Level, after: str) -> None:
-        if self._before != "(":                             # ``count(*)``
-            self._count()
+        if level.clause == "select":
+            level.stars.append(self._named if self._before == "." else "")
         if self._before == "." and not (
                 level.clause == "select" and after in (",", "from")
                 and self._item in ("select", "all", "distinct", ",", ")")
@@ -537,7 +577,13 @@ class _Reader:
     def _name(self, level: _Level, text: str, after: str) -> None:
         self._count()
         dotted = self._before == "."
-        self._item = self._before
+        self._item, self._named = self._before, text
+        if level.clause == "with":
+            level.cte = text
+        elif level.naming:
+            level.names.add(text)
+            if not self._ended and self._before != "as":    # …or it is the alias of what ended
+                level.width, level.steps = level.width + self._widths.get(text, 0), level.steps + 1
         table = not dotted and (after == "." or level.naming)
         if table:
             self.tables.add(text)
@@ -582,6 +628,7 @@ class _Reader:
             level.between = False
         elif word in _NEW_OPERAND:
             self._new_operand(level)
+        level.steps += word == "over"
         if word == "not":
             ended = self._ended                             # ``a NOT BETWEEN``: ``a`` still ended
         elif word == "case":
@@ -594,10 +641,12 @@ class _Reader:
             level.clause = word
             if word == "select":
                 self._count()
+                self._selected(level)                       # the one before a UNION
         elif word == "from" and not (self._before == "distinct" and self._before_that in ("is", "not")):
             level.clause, level.condition = word, False
         elif word == "on" or word in _JOINS:
             level.condition = word == "on"
+            self._full += word == "full"
         elif word in _CLAUSE_ENDS:
             level.clause = ""
             level.offset = level.offset or word == "offset"

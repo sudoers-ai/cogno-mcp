@@ -67,11 +67,15 @@ class Writer:
     """Random statements of the accepted grammar, of up to ``room`` characters or so."""
 
     def __init__(self, rng):
-        self.rng, self.aliases = rng, 0
+        self.rng, self.named, self.merged = rng, 0, 0
+        self.tables = {"orders": 5, "buyers": 2}        #: the columns of each, and of each WITH
+        self.around: "list[tuple[str, int]]" = []       #: the aliases of the queries around
 
     def atom(self):
-        return value(self.rng.choice(("id", "1", "o.id", "'a'", "total", "null", "true", "77", "'abc def'",
-                                      "current_date", "note", "'" + "x" * self.rng.randint(1, 60) + "'")))
+        text = self.rng.choice(("id", "id", "1", "o.id", "'a'", "total", "null", "true", "77", "'abc def'",
+                                "current_date", "note", "'" + "x" * self.rng.randint(1, 60) + "'"))
+        # a column that FULL JOINs merged is one of each table: COALESCE(COALESCE(a.id, b.id), c.id)
+        return value(text, 2 * (1 + self.merged) if text == "id" else None)
 
     def some(self, room, item, most=2000):
         """A list of about ``room`` characters, with a few items or with many small ones."""
@@ -161,30 +165,85 @@ class Writer:
         return inside(f"{operand.text}::int", operand, binds=CAST, left=min(CAST, operand.left))
 
     def query(self, room, levels):
-        text, size, made = self.select(room, levels)
+        text, size, made, _ = self.select(room, levels)
         return Piece(f"({text})", VALUE, VALUE, True, size, made + size)        # it is copied to be planned
 
     def exists(self, room, levels):
-        text, size, made = self.select(room, levels)
+        text, size, made, _ = self.select(room, levels)
         return Piece(f"exists ({text})", VALUE, VALUE, True, size, size + 2 * made)     # and planned in two ways
 
     def in_query(self, room, levels):
         left, query = on_the_left(self.expression(room // 2, levels), ADD), self.query(room // 2, levels)
         return inside(f"{left.text} in {query.text}", left, query, binds=IN, left=min(IN, left.left))
 
+    def alias(self):
+        self.named += 1
+        return f"s{self.named}"
+
+    def source(self, room, levels):
+        """One table of a FROM: its text, its alias, its columns, and the size of the query it may be."""
+        name = self.alias()
+        if room > 40 and levels and self.rng.random() < .4:
+            text, size, made, columns = self.select(room, levels - 1)
+            return f"({text}) {self.rng.choice(('', 'as '))}{name}", name, columns, size, made + size
+        table = self.rng.choice(sorted(self.tables))
+        return f"{table} {name}", name, self.tables[table], 0, 0
+
+    def tables_of(self, room, levels):
+        """A FROM: every table is written with its columns, and every JOIN with those of both its sides."""
+        many = self.rng.choice((1, 1, 2, 3, room // 30 + 1))
+        sources = [self.source(room // many, levels) for _ in range(many)]
+        text, _, width, size, made = sources[0]
+        written, full = width, self.rng.random() < .2
+        for each in sources[1:]:
+            sign = " full join {} using (id)" if full else self.rng.choice((
+                ", {}", " cross join {}", " join {} on true", " left outer join {} using (id)"))
+            text = text + sign.format(each[0])
+            width += each[2]
+            written += each[2] + (0 if sign.startswith(",") else width)
+            size, made = size + each[3], made + each[4]
+        if self.rng.random() < .2 and "," not in text:
+            text = f"({text})"
+        return text, [each[1:3] for each in sources], width, size + written, made + written, full * (many - 1)
+
     def select(self, room, levels):
-        parts = [self.expression(room // 2, levels), self.expression(room // 2, levels)]
-        if self.rng.random() < .3:
-            text = f"select {parts[0].text} from orders o union select {parts[1].text} from orders o"
-        else:
-            text = f"select {parts[0].text} from orders o where {parts[1].text}"
-        return text, sum(each.size for each in parts), sum(each.made for each in parts)
+        """A query, its size, what is made of it, and how many columns it gives."""
+        tables, before, size, made = dict(self.tables), "", 0, 0
+        if room > 100 and levels and self.rng.random() < .3:
+            for _ in range(self.rng.randint(1, 4)):
+                room = room * 2 // 3
+                text, its_size, its_made, columns = self.select(room // 2, levels - 1)
+                name = self.alias()
+                before += f"{', ' if before else 'with '}{name} as ({text})"
+                self.tables[name] = columns
+                size, made = size + its_size, made + its_made + its_size
+        source, aliases, width, its_size, its_made, merged = self.tables_of(room // 3, levels - 1 if levels else 0)
+        size, made = size + its_size, made + its_made
+        outer, self.merged = self.merged, merged
+        self.around.append(self.rng.choice(aliases))
+        items, columns = [self.expression(room // 3, levels)], 1
+        for _ in range(self.rng.choice((0, 0, 1, 2))):
+            star, stands_for = self.rng.choice([("*", width), *aliases, *self.around])
+            items.append(value(star if star == "*" else f"{star}.*", max(stands_for, 1)))
+            columns += stands_for
+        windows = self.rng.choice((0, 0, 0, 1, 5))
+        items += [value(f"count(*) over (order by id + {at})", 2) for at in range(windows)]
+        columns += windows
+        items.append(value("1", max(columns * windows, 1)))         # each window hands on all the columns
+        self.rng.shuffle(items)
+        parts, where = [*items, self.expression(room // 3, levels)], self.rng.random() < .7
+        text = f"{before} select {', '.join(each.text for each in items)} from {source} "
+        text += f"where {parts[-1].text}" if where else f"union all select {parts[-1].text} from buyers {self.alias()}"
+        self.around.pop()
+        self.tables, self.merged = tables, outer
+        return (text.strip(), size + sum(each.size for each in parts), made + sum(each.made for each in parts),
+                min(columns + 1, db_tools._MOST_COLUMNS))
 
 
 def statement(rng):
     """One, and what a server makes of it. Half are short, and one in four is as long as it may be."""
     room = rng.choice((60, 200, 900, 7000))
-    text, _, made = Writer(rng).select(room, 9)
+    text, _, made, _ = Writer(rng).select(room, 9)
     return text, made
 
 
@@ -264,6 +323,86 @@ def test_what_is_in_an_exists_is_counted_twice():
     exists, scalar = (counted(f"select {each} (select {long_sum(500)} from orders) from orders")[0]
                       for each in ("exists", "coalesce"))
     assert 1.9 < exists / scalar < 2.1
+
+
+# ───────────────────────────── a star, and what a FROM carries ─────────────────────────────
+
+@pytest.mark.parametrize("sql, columns, steps", [
+    ("select {} from orders", 5, 1), ("select {} from orders o", 5, 1), ("select {} from orders as buyers", 5, 1),
+    ("select {} from orders, buyers", 7, 2), ("select {} from orders o join buyers b on o.id = b.id", 7, 2),
+    ("select {} from (orders o cross join buyers b)", 7, 2), ("select {} from (orders join buyers using (id)) x, buyers", 9, 3),
+    ("select {} from (select * from orders) x", 5, 1), ("select {} from (select id, note from orders) x", 2, 1),
+    ("select {} from ((select * from buyers) union (select * from orders)) x", 5, 1),
+    ("select {} from ((select * from orders)) x", 5, 1), ("select {} from orders, now() n", 6, 2),
+    ("with w as (select * from orders, buyers) select {} from w a, w b", 14, 2),
+    ("with w as ((select * from orders)) select {} from w", 5, 1),
+    ("with w as (select id from orders), orders as (select * from w a, w b) select {} from orders", 5, 1),
+    ("with w as (select id from orders), v as (select * from w a, w b) select {} from v", 2, 1),
+    ("select {}, count(*) over () from orders", 5, 2), ("select 1 union select {} from orders", 5, 1),
+    ("select {} from vault, orders", 5, 2), ("select {} from orders order by id, note, total", 5, 1),
+    ("select {} from (select id from orders order by note, total) x, buyers group by id, note", 3, 2), ("select distinct on (id) {} from orders", 5, 1),
+])
+def test_a_star_costs_the_columns_it_stands_for(sql, columns, steps):
+    """As many as its FROM has, once for each table and each window of the query. A ``1`` is one column."""
+    assert counted(sql.format("*"))[0] - counted(sql.format("1"))[0] == (columns - 1) * steps
+
+
+def test_a_star_of_one_table_is_not_dearer_than_its_from_and_one_from_outside_is_the_dearest():
+    of_two = "select {} from orders o join buyers b on o.id = b.id"
+    assert counted(of_two.format("b.*"))[0] - counted(of_two.format("b.x"))[0] == 2 * (7 - 1)
+    outside = "select 1 from orders o where exists (select {} from buyers b)"
+    assert counted(outside.format("o.*"))[0] - counted(outside.format("o.x"))[0] == (1664 - 1) * 2 * 2
+    assert counted(outside.format("b.*"))[0] - counted(outside.format("b.x"))[0] == (2 - 1) * 2 * 2
+    assert counted("select o.id * 2 from orders o")[0] - counted("select o.id - 2 from orders o")[0] == 1000, "no star"
+
+
+@pytest.mark.parametrize("step", ["select t.*, t.* from ({}) t", "select *, t.* from ({}) t", "select *, * from ({}) t"])
+def test_columns_that_double_at_each_query_are_counted(step):
+    def nested(levels):
+        sql = "select * from orders"
+        for _ in range(levels):
+            sql = step.format(sql)
+        return counted(sql)[1]
+    assert nested(4) is None and nested(9) is None and nested(14) == nested(40) == "too_many"
+
+
+def test_columns_double_with_one_star_in_each_select_list_too():
+    """So it is the columns that are counted, and not the stars: these are as plain as any."""
+    def doubled(steps):
+        names = ["orders", *(f"w{at}" for at in range(steps))]
+        withs = [f"{new} as (select * from {old} a, {old} b)" for old, new in zip(names, names[1:])]
+        return counted(f"with {', '.join(withs)} select * from {names[-1]}")[1]
+    assert doubled(3) is None and doubled(14) == "too_many"
+
+
+def test_a_wide_query_that_is_read_many_times_is_counted_each_time():
+    wide = f"with w as (select {', '.join(['o.*'] * 100)} from orders o) select count(*) from w w0"
+    joined = "".join(f" cross join w w{at}" for at in range(1, 30))
+    assert counted(wide)[1] is None and counted(wide + joined)[1] == "too_many"
+
+
+def test_every_window_hands_on_every_column():
+    def windows(how_many):
+        return ", ".join(f"count(*) over (order by id + {at})" for at in range(how_many))
+    assert counted(f"select {windows(20)} from orders")[1] is None
+    assert counted(f"select {windows(20)}, {', '.join(['o.*'] * 1000)} from orders o")[1] == "too_many"
+
+
+def test_a_column_that_full_joins_merged_is_counted_for_each_table():
+    def merged(joins, sign="full"):
+        tables = "".join(f" {sign} join buyers b{at} using (id)" for at in range(joins))
+        return counted(f"select {'id + ' * 800} 1 from orders{tables}")[1]
+    assert merged(5) is None and merged(50) == "too_many" and merged(50, "left") is None
+
+
+@pytest.mark.parametrize("sql", [
+    "select o.*, b.* from orders o join buyers b on b.id = o.id", "select * from orders o left join buyers b using (id)",
+    "with a as (select o.*, b.city from orders o join buyers b using (id)), c as (select a.*, count(*) over "
+    "(partition by city) n from a) select c.*, d.* from c full join a d using (id) where n between 1 and 9",
+    "select o.id from orders o where not exists (select b.* from buyers b where not exists (select * from orders p "
+    "where p.id = b.id and p.note = o.note))"])
+def test_a_star_a_person_would_write_is_let_through(sql):
+    assert counted(sql)[1] is None and counted(sql)[0] < 2_000
 
 
 # ───────────────────────────── one call the clock cannot stop ─────────────────────────────
